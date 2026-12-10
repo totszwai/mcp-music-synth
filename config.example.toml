@@ -1,0 +1,24 @@
+# Copy to config.toml and point each engine at the python inside its own venv.
+# Optional: without it only songs work, configured through environment variables.
+# Relative paths are relative to this file. Use forward slashes on Windows too.
+
+workspace = "workspace"   # inputs, job outputs, trained voice models and the job database
+http_port = 8765          # used by --http when no port is given
+# public_url = "http://my-desktop:8765"  # base of get_file download links; defaults to the --http host
+# output_dir = "//server/share"  # copy finished outputs here; OUTPUT_DIR wins
+
+[yue2]  # songs. YUE2_* env vars override these.
+# dir = "C:/AI/yue2.cpp"     # yue2.cpp folder; with autostart the server runs build/Release/yue-server.exe from it
+# autostart = true
+# url = "http://127.0.0.1:8087"
+# args = "--model models/YuE2-3B-Q8_0.gguf --vae models/YuE2-Vae-F32.gguf"
+
+[engines.applio]   # Applio (RVC training and inference)
+command = ["C:/AI/Applio/env/python.exe", "C:/AI/Applio/core.py"]
+cwd = "C:/AI/Applio"
+
+[engines.demucs]
+command = ["C:/AI/demucs/.venv/Scripts/python.exe", "-m", "demucs"]
+
+[engines.ffmpeg]
+command = ["ffmpeg"]

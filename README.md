@@ -1,0 +1,119 @@
+# mcp-music-synth
+
+A standalone MCP server that lets an agent write songs with [YuE2](https://github.com/ServeurpersoCom/yue2.cpp), and, when those tools are installed, train and swap voices (RVC via Applio), split stems (Demucs) and mix (ffmpeg) on a local GPU. It works with any MCP client.
+
+| Tool                                                          | Does                                          | Engine         |
+| ------------------------------------------------------------- | --------------------------------------------- | -------------- |
+| `generate_song(style, lyrics, duration, seed?, options?, title?)` | style tags + lyrics → MP3 or WAV song     | YuE2           |
+| `generate_songs(songs)`                                       | queue several songs at once, returns job_ids  | YuE2           |
+| `train_voice(name, clips_dir, epochs?)`                       | clips → `models/<name>/<name>.pth` + `.index` | RVC via Applio |
+| `convert_voice(input, model, pitch_shift?)`                   | vocal track → that voice                      | RVC via Applio |
+| `separate_stems(input)`                                       | song → `vocals.wav` + `no_vocals.wav`         | Demucs         |
+| `mix(vocals, instrumental, vocal_gain_db?)`                   | vocal over instrumental                       | ffmpeg         |
+| `put_file(name, content_base64)`                              | upload an input, returns its path             | —              |
+| `job_status(job_id)`                                          | state, outputs, log tail                      | —              |
+| `get_file(path)`                                              | download URL (HTTP mode) or base64            | —              |
+
+The engine tools return a `job_id` at once. One worker runs jobs one after another in the order they were queued, so jobs never fight over GPU memory, and a job that fails does not stop the next ones. `generate_songs` queues a list of song requests (each with the same fields as `generate_song`) in one call; if any song in the list is invalid, nothing is queued. Jobs live in `<workspace>/jobs.sqlite3`: jobs still queued when the server stops are picked up again when it starts, and a job that was running comes back as `error: interrupted`. All paths are relative to the workspace, and anything outside it is rejected.
+
+## Install and run
+
+Needs Python 3.11+.
+
+```bash
+uvx --from git+https://github.com/totszwai/mcp-music-synth mcp-music-synth      # run without installing
+pip install git+https://github.com/totszwai/mcp-music-synth && mcp-music-synth  # or install it
+```
+
+`python -m music_synth` does the same as `mcp-music-synth`. By default it speaks MCP over stdio; `--http HOST[:PORT]` serves streamable HTTP at `/mcp` instead (no auth, so don't bind it to a public interface).
+
+## Connect a client
+
+Environment variables configure it (see [Settings](#settings)); `config.toml` is optional.
+
+**Generic MCP clients** (Claude Desktop, Cursor and others), in their MCP config JSON:
+
+```json
+{
+  "mcpServers": {
+    "music-synth": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/totszwai/mcp-music-synth", "mcp-music-synth"],
+      "env": {
+        "YUE2_URL": "http://127.0.0.1:8087",
+        "OUTPUT_DIR": "C:/Users/you/Music/songs"
+      }
+    }
+  }
+}
+```
+
+If `uvx` isn't on the client's PATH, use its full path, or `pip install` the package and set `"command": "mcp-music-synth"` with `"args": []`.
+
+**[mcpserve](https://github.com/totszwai/mcpserve)** (a sibling project), in its `config.toml`:
+
+```toml
+[[mcp]]
+name = "music-synth"
+command = "uvx"
+args = ["--from", "git+https://github.com/totszwai/mcp-music-synth", "mcp-music-synth"]
+env = { YUE2_URL = "http://127.0.0.1:8087", OUTPUT_DIR = "C:/Users/you/Music/songs" }
+```
+
+## Settings
+
+Each setting is read in this order: the environment variable, then `config.toml`, then the default.
+
+| Environment variable | `config.toml`      | Default                 |
+| -------------------- | ------------------- | ----------------------- |
+| `YUE2_DIR`           | `[yue2] dir`        | none                    |
+| `YUE2_AUTOSTART`     | `[yue2] autostart`  | `false`                 |
+| `YUE2_URL`           | `[yue2] url`        | `http://127.0.0.1:8087` |
+| `YUE2_ARGS`          | `[yue2] args`       | the model flags of the YuE2 README |
+| `OUTPUT_DIR`         | `output_dir`        | none (workspace only)   |
+
+- **YuE2 folder** (`YUE2_DIR`): where yue2.cpp is built. Only needed for autostart.
+- **Start YuE2 automatically** (`YUE2_AUTOSTART`, `true`/`false`): run `build/Release/yue-server.exe` (`build/yue-server` elsewhere) from the YuE2 folder with `--host 127.0.0.1 --port <port of YUE2_URL>` plus `YUE2_ARGS`, and stop it when this server exits. It never starts a second server if one already answers. Otherwise start `yue-server` yourself.
+- **YuE2 server address** (`YUE2_URL`): where the YuE2 server listens.
+- **YuE2 extra arguments** (`YUE2_ARGS`): command-line flags for yue-server, relative to the YuE2 folder (models, adapters, `--device`).
+- **Output folder** (`OUTPUT_DIR`): each finished job's output files are copied there as `<job id>-<title>.<ext>`, or `<job id>-<file name>.<ext>` without a title (`title` only names this copy). A song's `song.json` replay request is copied next to it. Network shares such as `\\server\share` work if the account running the server can write to them. The local copy in the workspace always stays; if the copy fails, the job is still `done` and `job_status` shows a `warning`.
+
+**Config and workspace location.** `config.toml` is read from, in order: `--config PATH`, `$MUSIC_SYNTH_CONFIG`, then `config.toml` in the user config folder:
+
+- Windows: `%APPDATA%\music-synth\config.toml`
+- Linux/macOS: `$XDG_CONFIG_HOME/music-synth/config.toml`, else `~/.config/music-synth/config.toml`
+
+A missing file is fine. Copy [`config.example.toml`](config.example.toml) there and edit it to configure the RVC, Demucs and ffmpeg engines. The **workspace** (inputs, job outputs, trained voice models, the job database, `yue2.log`) is `workspace/` next to that `config.toml`, unless `workspace = "..."` in `config.toml` or `$MUSIC_SYNTH_WORKSPACE` says otherwise (a relative value is relative to `config.toml`). Nothing is written into the installed package.
+
+## YuE2 setup
+
+Build [yue2.cpp](https://github.com/ServeurpersoCom/yue2.cpp) and download its models yourself; they are not included. The server talks to its `yue-server` over HTTP (`POST /synth`, then polls `/job`) and saves the first track as `jobs/<id>/out/song.mp3`.
+
+- `style`: comma-separated tags (`upbeat j-pop, female vocal, 128 bpm`); `lyrics` may use `[verse]` / `[chorus]` tags.
+- Optional `seed` sets YuE2's acoustic seed. Optional `options` is merged into YuE2's [request JSON](https://github.com/ServeurpersoCom/yue2.cpp/blob/master/docs/ARCHITECTURE.md#request-json-reference) for any other field (`lm_seed`, `steps`, `cfg_scale`, `output_format`, `adapters`, …); `style`, `lyrics`, `duration` and `seed` win over `options`. With `output_format` `wav16`, `wav24` or `wav32` the song is saved as `song.wav`.
+- YuE2's replay request for the song is saved next to it as `song.json` (pass it as `options` to reproduce the song), and `job_status` reports the `seed` and `lm_seed` it used.
+
+> **Warning:** YuE2's `server.cmd` binds `yue-server` to `0.0.0.0` with no authentication, so anyone who can reach that port can use it. Prefer starting it yourself with `--host 127.0.0.1`, or use this server's autostart, which binds to `127.0.0.1`.
+
+The first song is slow while the models load; the YuE2 server's output goes to `<workspace>/yue2.log`.
+
+## Optional engines (RVC, Demucs, ffmpeg)
+
+Each has its own environment because Applio and Demucs need different torch versions. An engine that isn't configured only fails its own tool, with a message saying what to fix.
+
+- **Applio** (RVC): run `run-install.bat` from a clone of https://github.com/IAHispano/Applio, then `env\python.exe core.py prerequisites`. Point `[engines.applio]` in `config.toml` at `env/python.exe` + `core.py`.
+- **Demucs** (stems): in its own venv, `pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128` then `pip install demucs`. Point `[engines.demucs]` at it.
+- **ffmpeg**: `winget install Gyan.FFmpeg` (Windows) so `ffmpeg` is on PATH; `[engines.ffmpeg] command = ["ffmpeg"]`.
+
+## Tests
+
+No GPU needed; fake engines and a fake YuE2 server stand in for the real ones:
+
+```
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+## License
+
+MIT, see [LICENSE](LICENSE).

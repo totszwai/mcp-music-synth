@@ -1,0 +1,306 @@
+import base64
+import json
+import os
+import stat
+import sys
+import time
+from pathlib import Path
+
+import anyio
+import pytest
+from mcp import Client
+from starlette.testclient import TestClient
+
+from fake_yue2 import MP3, WAV as SONG_WAV, FakeYue2
+from music_synth.__main__ import default_config
+from music_synth.server import build_server, load_config
+
+FAKE = Path(__file__).with_name("fake_engine.py")
+ALL_ENGINES = ("applio", "demucs", "ffmpeg")
+
+
+@pytest.fixture(autouse=True)
+def no_settings_env(monkeypatch):
+    monkeypatch.setattr("music_synth.yue2.POLL_S", 0.05)
+    for name in [n for n in os.environ if n.startswith("YUE2_")
+                 or n in ("OUTPUT_DIR", "MUSIC_SYNTH_WORKSPACE")]:
+        monkeypatch.delenv(name)
+
+
+def make_config(tmp_path: Path, engines=ALL_ENGINES, yue2_url: str | None = None) -> dict:
+    lines = ['workspace = "ws"']
+    for engine in engines:
+        command = json.dumps([sys.executable, str(FAKE), engine])
+        lines.append(f"[engines.{engine}]\ncommand = {command}")
+    tmp_path.mkdir(exist_ok=True)
+    path = tmp_path / "config.toml"
+    path.write_text("\n".join(lines), "utf-8")
+    config = load_config(path)
+    if yue2_url:
+        config["yue2"] = {"url": yue2_url}
+    return config
+
+
+def call(mcp, tool: str, **args) -> dict:
+    async def run():
+        async with Client(mcp) as client:
+            result = await client.call_tool(tool, args)
+            text = result.content[0].text
+            return {"error": text} if result.is_error else json.loads(text)
+    return anyio.run(run)
+
+
+def wait_done(mcp, job_id: str) -> dict:
+    for _ in range(200):
+        status = call(mcp, "job_status", job_id=job_id)
+        if status["state"] in ("done", "error"):
+            return status
+        time.sleep(0.05)
+    raise AssertionError(f"job {job_id} never finished")
+
+
+def run_job(mcp, tool: str, **args) -> list[str]:
+    status = wait_done(mcp, call(mcp, tool, **args)["job_id"])
+    assert status["state"] == "done", status
+    return status["outputs"]
+
+
+WAV = base64.b64encode(b"RIFF fake clip").decode()
+
+
+def test_full_song_pipeline(tmp_path):
+    yue2 = FakeYue2()
+    config = make_config(tmp_path, yue2_url=yue2.url)
+    mcp = build_server(config)
+    workspace = config["workspace"]
+
+    [song] = run_job(mcp, "generate_song", lyrics="[verse]\nla la", style="pop, female vocal", duration=30)
+    assert yue2.requests == [{"lyrics": "[verse]\nla la", "style": "pop, female vocal", "duration": 30,
+                              "output_format": "mp3"}]
+    assert song.endswith("/song.mp3") and (workspace / song).read_bytes() == MP3  # first track, bytes intact
+
+    vocals, instrumental = run_job(mcp, "separate_stems", input=song)
+    assert vocals.endswith("/vocals.wav") and instrumental.endswith("/no_vocals.wav")
+
+    clip = call(mcp, "put_file", name="singer-clips/01.wav", content_base64=WAV)["path"]
+    assert clip == "inputs/singer-clips/01.wav"
+    assert run_job(mcp, "train_voice", name="singer", clips_dir="inputs/singer-clips", epochs=10) == [
+        "models/singer/singer.pth", "models/singer/singer.index"]
+
+    [converted] = run_job(mcp, "convert_voice", input=vocals, model="singer", pitch_shift=2)
+    [mixed] = run_job(mcp, "mix", vocals=converted, instrumental=instrumental, vocal_gain_db=-3)
+
+    fetched = call(mcp, "get_file", path=mixed)
+    assert base64.b64decode(fetched["content_base64"])[:4] == b"RIFF"
+
+
+def test_song_seed_options_and_replay(tmp_path):
+    yue2 = FakeYue2()
+    config = make_config(tmp_path, yue2_url=yue2.url)
+    mcp = build_server(config)
+    workspace = config["workspace"]
+
+    job = call(mcp, "generate_song", style="pop", lyrics="", duration=30, seed=5,
+               options={"seed": 1, "lm_seed": 7, "steps": 16, "output_format": "wav16"})["job_id"]
+    status = wait_done(mcp, job)
+    assert yue2.requests == [{"style": "pop", "lyrics": "", "duration": 30, "seed": 5, "lm_seed": 7, "steps": 16,
+                              "output_format": "wav16"}]  # the explicit seed wins over options
+    [song] = status["outputs"]
+    assert song.endswith("/song.wav") and (workspace / song).read_bytes() == SONG_WAV
+    assert (status["seed"], status["lm_seed"]) == (11, 22)  # from YuE2's replay request, saved next to the song
+    assert json.loads((workspace / song).with_suffix(".json").read_text()) == {"seed": 11, "lm_seed": 22}
+
+    bad = wait_done(mcp, call(mcp, "generate_song", style="pop", lyrics="", duration=30,
+                              options={"output_format": "flac"})["job_id"])
+    assert bad["state"] == "error" and bad["error"] == "YuE2 /synth failed: unknown output format"
+
+
+def test_engine_failure_marks_job_error(tmp_path):
+    config = make_config(tmp_path)
+    config["engines"]["demucs"]["command"] = [sys.executable, str(FAKE), "silent"]  # exits 0, writes nothing
+    config["engines"]["ffmpeg"]["command"] = [sys.executable, "-c", "import sys; sys.exit(3)"]
+    mcp = build_server(config)
+    clip = call(mcp, "put_file", name="song.wav", content_base64=WAV)["path"]
+
+    stems = wait_done(mcp, call(mcp, "separate_stems", input=clip)["job_id"])
+    assert stems["state"] == "error" and "Demucs produced no output" in stems["error"]
+    mixed = wait_done(mcp, call(mcp, "mix", vocals=clip, instrumental=clip)["job_id"])
+    assert mixed["state"] == "error" and "exited with code 3" in mixed["error"]
+    assert "not found" in call(mcp, "convert_voice", input=clip, model="nobody")["error"]
+
+
+def test_restart_marks_running_job_interrupted(tmp_path):
+    config = make_config(tmp_path, yue2_url=FakeYue2().url)
+    first = build_server(config)
+    [song] = run_job(first, "generate_song", lyrics="[Instrumental]", style="lofi", duration=10)
+    first.jobs._execute("INSERT INTO jobs (id, kind, params, state, created, updated)"
+                        " VALUES ('stuck', 'mix', '{}', 'running', 0, 0)")
+
+    second = build_server(config)
+    assert call(second, "job_status", job_id="stuck")["error"] == "interrupted"
+    done = [r for r in second.jobs.db.execute("SELECT id, outputs FROM jobs WHERE state='done'")]
+    assert json.loads(done[0][1]) == [song]
+
+
+def test_paths_outside_workspace_are_rejected(tmp_path):
+    config = make_config(tmp_path)
+    mcp = build_server(config, public_url="http://box:8765")
+    (tmp_path / "secret.txt").write_text("nope")
+    for path in ("../secret.txt", str(tmp_path / "secret.txt"), "..\\secret.txt"):
+        assert "error" in call(mcp, "get_file", path=path)
+    for name in ("../evil.wav", "a/../../evil.wav", "CON.wav", ".hidden"):
+        assert "unsafe name" in call(mcp, "put_file", name=name, content_base64=WAV)["error"]
+    assert not (tmp_path / "evil.wav").exists()
+
+    clip = call(mcp, "put_file", name="clip.wav", content_base64=WAV)["path"]
+    assert call(mcp, "get_file", path=clip)["url"] == "http://box:8765/files/inputs/clip.wav"
+    http = TestClient(mcp.streamable_http_app())
+    assert http.get("/files/inputs/clip.wav").content == base64.b64decode(WAV)
+    assert http.get("/files/%2E%2E/secret.txt").status_code == 404
+
+
+def test_missing_engine_is_a_clear_tool_error(tmp_path):
+    mcp = build_server(make_config(tmp_path, engines=()))
+    clip = call(mcp, "put_file", name="song.wav", content_base64=WAV)["path"]
+    assert "engine 'demucs' is not configured" in call(mcp, "separate_stems", input=clip)["error"]
+
+    config = make_config(tmp_path)
+    config["engines"]["ffmpeg"]["command"] = ["definitely-not-installed-ffmpeg"]
+    error = call(build_server(config), "mix", vocals=clip, instrumental=clip)["error"]
+    assert "engine 'ffmpeg' not found" in error
+
+
+def test_song_failures_are_job_errors(tmp_path):
+    down = build_server(make_config(tmp_path, yue2_url="http://127.0.0.1:9"))  # nothing listens here
+    status = wait_done(down, call(down, "generate_song", style="pop", lyrics="", duration=10)["job_id"])
+    assert status["state"] == "error" and "not answering" in status["error"]
+
+    failing = build_server(make_config(tmp_path / "f", yue2_url=FakeYue2(fail=True).url))
+    status = wait_done(failing, call(failing, "generate_song", style="pop", lyrics="", duration=10)["job_id"])
+    assert status["state"] == "error" and "failed" in status["error"]
+
+    mcp = build_server(make_config(tmp_path / "v"))
+    assert "style and/or lyrics" in call(mcp, "generate_song", style=" ", lyrics="", duration=10)["error"]
+    assert "duration must be" in call(mcp, "generate_song", style="pop", lyrics="", duration=5)["error"]
+
+
+def test_settings_come_from_env(tmp_path, monkeypatch):
+    yue2 = FakeYue2()
+    monkeypatch.setenv("YUE2_URL", yue2.url)
+    mcp = build_server(make_config(tmp_path, yue2_url="http://127.0.0.1:9"))  # the env wins over config.toml
+    assert run_job(mcp, "generate_song", style="pop", lyrics="", duration=10)
+    assert len(yue2.requests) == 1
+
+
+def fake_yue2_dir(tmp_path: Path) -> Path:
+    exe = tmp_path / "yue2" / "build" / "yue-server"
+    exe.parent.mkdir(parents=True)
+    runner = Path(__file__).with_name("fake_yue2.py")
+    exe.write_text(f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(runner)!r}, run_name='__main__')\n")
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    return exe.parent.parent
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake server binary is a shebang script")
+def test_autostart_runs_and_stops_yue2(tmp_path, monkeypatch):
+    probe = FakeYue2()
+    port = probe.server_address[1]  # borrow a free port, then free it
+    probe.shutdown()
+    probe.server_close()
+    monkeypatch.setenv("YUE2_DIR", str(fake_yue2_dir(tmp_path)))
+    monkeypatch.setenv("YUE2_AUTOSTART", "true")
+    monkeypatch.setenv("YUE2_URL", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("YUE2_ARGS", "--model models\\a.gguf --adapters adapters")
+    mcp = build_server(make_config(tmp_path))
+    proc = mcp.yue.proc
+    assert proc and run_job(mcp, "generate_song", style="pop", lyrics="", duration=10)
+    log = (tmp_path / "ws" / "yue2.log").read_text()
+    assert "host='127.0.0.1'" in log and "model='models/a.gguf'" in log and "adapters='adapters'" in log
+    mcp.yue.stop()
+    assert proc.poll() is not None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake server binary is a shebang script")
+def test_autostart_skips_a_server_that_already_answers(tmp_path, monkeypatch):
+    running = FakeYue2()
+    monkeypatch.setenv("YUE2_DIR", str(fake_yue2_dir(tmp_path)))
+    monkeypatch.setenv("YUE2_AUTOSTART", "true")
+    mcp = build_server(make_config(tmp_path, yue2_url=running.url))
+    assert mcp.yue.proc is None
+    assert run_job(mcp, "generate_song", style="pop", lyrics="", duration=10)
+
+
+def test_batch_of_songs_runs_in_order_past_a_failure(tmp_path):
+    yue2 = FakeYue2()
+    mcp = build_server(make_config(tmp_path, yue2_url=yue2.url))
+    songs = [{"style": style, "lyrics": "", "duration": 10} for style in ("one", "fail", "three")]
+    ids = call(mcp, "generate_songs", songs=songs)["job_ids"]
+    assert len(ids) == 3 and len(set(ids)) == 3
+    states = [wait_done(mcp, job)["state"] for job in ids]
+    assert states == ["done", "error", "done"]
+    assert [r["style"] for r in yue2.requests] == ["one", "fail", "three"]
+
+    bad = call(mcp, "generate_songs", songs=[songs[0], {"style": "x", "lyrics": "", "duration": 5}])
+    assert "songs[1]: duration must be" in bad["error"]
+    assert len(yue2.requests) == 3  # an invalid batch queues nothing
+
+
+def test_output_folder_gets_readable_copies(tmp_path, monkeypatch):
+    out = tmp_path / "share" / "agent"
+    monkeypatch.setenv("OUTPUT_DIR", str(out))
+    config = make_config(tmp_path, yue2_url=FakeYue2().url)
+    mcp = build_server(config)
+    workspace = config["workspace"]
+
+    job = call(mcp, "generate_song", style="pop", lyrics="", duration=10, title="singer: Night/Drive?")["job_id"]
+    status = wait_done(mcp, job)
+    assert status["state"] == "done" and status["warning"] is None
+    assert sorted(p.name for p in out.iterdir()) == [f"{job}-singer-Night-Drive.json", f"{job}-singer-Night-Drive.mp3"]
+    assert (out / f"{job}-singer-Night-Drive.mp3").read_bytes() == MP3
+    assert json.loads((out / f"{job}-singer-Night-Drive.json").read_text()) == {"seed": 11, "lm_seed": 22}
+    assert (workspace / status["outputs"][0]).read_bytes() == MP3  # local copy stays, get_file keeps working
+
+    plain = wait_done(mcp, call(mcp, "generate_song", style="pop", lyrics="", duration=10)["job_id"])
+    assert (out / f"{plain['job_id']}-song.mp3").is_file()  # no title: the file name
+
+
+def test_output_folder_failure_is_a_warning(tmp_path, monkeypatch):
+    blocker = tmp_path / "not-a-folder"
+    blocker.write_text("x")
+    monkeypatch.setenv("OUTPUT_DIR", str(blocker / "songs"))
+    config = make_config(tmp_path, yue2_url=FakeYue2().url)
+    mcp = build_server(config)
+    status = wait_done(mcp, call(mcp, "generate_song", style="pop", lyrics="", duration=10)["job_id"])
+    assert status["state"] == "done"
+    assert status["warning"].startswith(f"could not copy outputs to output folder {blocker / 'songs'}")
+    assert (config["workspace"] / status["outputs"][0]).read_bytes() == MP3
+
+
+def test_restart_resumes_queued_jobs(tmp_path):
+    config = make_config(tmp_path, yue2_url=FakeYue2().url)
+    first = build_server(config)
+    first.jobs._execute("INSERT INTO jobs (id, kind, params, state, created, updated)"
+                        " VALUES ('waiting', 'generate_song', ?, 'queued', 1, 1)",
+                        json.dumps({"style": "pop", "lyrics": "", "duration": 10}))
+    assert wait_done(build_server(config), "waiting")["state"] == "done"
+
+
+def test_env_names_win_over_config_toml(tmp_path, monkeypatch):
+    monkeypatch.setenv("YUE2_URL", "http://env:1")
+    monkeypatch.setenv("YUE2_AUTOSTART", "false")
+    monkeypatch.setenv("OUTPUT_DIR", str(tmp_path / "env-out"))
+    config = make_config(tmp_path)
+    config["yue2"] = {"url": "http://file:1", "autostart": True}
+    config["output_dir"] = str(tmp_path / "file-out")
+    mcp = build_server(config)
+    assert mcp.yue.url == "http://env:1" and mcp.yue.autostart is False
+    assert mcp.jobs.output_dir == str(tmp_path / "env-out")
+
+
+def test_workspace_env_and_default_config_outside_the_package(tmp_path, monkeypatch):
+    monkeypatch.setenv("MUSIC_SYNTH_WORKSPACE", str(tmp_path / "data"))
+    assert load_config(tmp_path / "missing.toml")["workspace"] == tmp_path / "data"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    default = default_config()
+    assert default == tmp_path / "xdg" / "music-synth" / "config.toml"
+    assert not default.is_relative_to(Path(__file__).resolve().parent.parent / "music_synth")

@@ -1,0 +1,119 @@
+"""Persistent job queue: one worker thread runs one engine job at a time so jobs never share the GPU."""
+
+import json
+import os
+import queue
+import re
+import shutil
+import sqlite3
+import threading
+import time
+import traceback
+import uuid
+from pathlib import Path
+from typing import Callable
+
+from mcp.server.mcpserver.exceptions import ToolError
+
+LOG_TAIL_LINES = 20
+
+Runner = Callable[[dict, Path, Path], list[str]]  # (params, job_dir, log_path) -> output paths
+
+
+class JobQueue:
+    def __init__(self, workspace: Path, runners: dict[str, Runner], config: dict | None = None):
+        self.workspace = workspace
+        # Env OUTPUT_DIR; config.toml's top-level output_dir is the fallback.
+        self.output_dir = str(os.environ.get("OUTPUT_DIR")
+                              or (config or {}).get("output_dir") or "").strip()
+        self.runners = runners
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(workspace / "jobs.sqlite3", check_same_thread=False)
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, kind TEXT, params TEXT, state TEXT,"
+            " outputs TEXT DEFAULT '[]', error TEXT, created REAL, updated REAL)"
+        )
+        if "warning" not in {row[1] for row in self.db.execute("PRAGMA table_info(jobs)")}:
+            self.db.execute("ALTER TABLE jobs ADD COLUMN warning TEXT")  # databases from before the output folder
+        # A job that was running when the server stopped cannot be resumed mid-way.
+        self._execute("UPDATE jobs SET state='error', error='interrupted', updated=? WHERE state='running'", time.time())
+        self.pending: queue.Queue[str] = queue.Queue()
+        for (job_id,) in self.db.execute("SELECT id FROM jobs WHERE state='queued' ORDER BY created").fetchall():
+            self.pending.put(job_id)
+        threading.Thread(target=self._work, daemon=True, name="music-synth-worker").start()
+
+    def _execute(self, sql: str, *args) -> None:
+        with self.lock:
+            self.db.execute(sql, args)
+            self.db.commit()
+
+    def submit(self, kind: str, params: dict) -> str:
+        job_id = uuid.uuid4().hex[:12]
+        now = time.time()
+        self._execute(
+            "INSERT INTO jobs (id, kind, params, state, created, updated) VALUES (?, ?, ?, 'queued', ?, ?)",
+            job_id, kind, json.dumps(params), now, now,
+        )
+        self.pending.put(job_id)
+        return job_id
+
+    def status(self, job_id: str) -> dict:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT kind, state, outputs, error, warning FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+        if row is None:
+            raise ToolError(f"unknown job_id: {job_id}")
+        kind, state, outputs, error, warning = row
+        log_path = self.workspace / "jobs" / job_id / "log.txt"
+        log_tail = ""
+        if log_path.exists():
+            log_tail = "\n".join(log_path.read_text("utf-8", errors="replace").splitlines()[-LOG_TAIL_LINES:])
+        status = {"job_id": job_id, "kind": kind, "state": state, "outputs": json.loads(outputs),
+                  "error": error, "warning": warning, "log_tail": log_tail}
+        replay = self.workspace / "jobs" / job_id / "out" / "song.json"  # YuE2's replay request, saved next to the song
+        if replay.is_file():
+            request = json.loads(replay.read_text("utf-8"))
+            status.update({key: request[key] for key in ("seed", "lm_seed") if key in request})
+        return status
+
+    def _work(self) -> None:
+        while True:
+            job_id = self.pending.get()
+            with self.lock:
+                kind, params = self.db.execute("SELECT kind, params FROM jobs WHERE id=?", (job_id,)).fetchone()
+            self._execute("UPDATE jobs SET state='running', updated=? WHERE id=?", time.time(), job_id)
+            job_dir = self.workspace / "jobs" / job_id
+            job_dir.mkdir(parents=True, exist_ok=True)
+            log_path = job_dir / "log.txt"
+            try:
+                params = json.loads(params)
+                outputs = self.runners[kind](params, job_dir, log_path)
+                warning = self._export(job_id, params.get("title"), outputs)
+                self._execute("UPDATE jobs SET state='done', outputs=?, warning=?, updated=? WHERE id=?",
+                              json.dumps(outputs), warning, time.time(), job_id)
+            except Exception as err:  # any engine failure ends this job only, never the worker
+                with open(log_path, "a", encoding="utf-8") as log:
+                    log.write(traceback.format_exc())
+                self._execute("UPDATE jobs SET state='error', error=?, updated=? WHERE id=?",
+                              str(err) or type(err).__name__, time.time(), job_id)
+
+    def _export(self, job_id: str, title: str | None, outputs: list[str]) -> str | None:
+        """Copy a finished job's outputs (and a song's song.json) to the output folder as
+        <job id>-<title or file name>.<ext>. Returns a warning instead of raising: the local outputs stay."""
+        if not self.output_dir:
+            return None
+        try:
+            target = Path(self.output_dir)
+            target.mkdir(parents=True, exist_ok=True)
+            slug = re.sub(r"[^\w-]+", "-", title or "").strip("-_")[:60]
+            for relative in outputs:
+                source = self.workspace / relative
+                stem = source.stem if not slug or len(outputs) > 1 else ""  # keep several outputs apart
+                name = "-".join(part for part in (job_id, slug, stem) if part)
+                shutil.copy2(source, target / f"{name}{source.suffix}")
+                if source.with_suffix(".json").is_file():  # YuE2's replay request, saved next to the song
+                    shutil.copy2(source.with_suffix(".json"), target / f"{name}.json")
+        except OSError as err:
+            return f"could not copy outputs to output folder {self.output_dir}: {err}"
+        return None

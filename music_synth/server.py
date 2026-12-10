@@ -1,0 +1,184 @@
+"""MCP tools. Every path an agent sends is resolved inside the workspace before anything touches it."""
+
+import base64
+import os
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from starlette.requests import Request
+from starlette.responses import FileResponse, PlainTextResponse
+
+from .engines import make_runners, require_engine
+from .jobs import JobQueue
+from .yue2 import Yue2
+
+SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+MAX_INLINE_BYTES = 8 * 1024 * 1024
+
+
+def load_config(path: str | Path) -> dict:
+    path = Path(path).resolve()
+    config = tomllib.loads(path.read_text("utf-8")) if path.is_file() else {}  # songs only need the env settings
+    # $MUSIC_SYNTH_WORKSPACE wins; a relative workspace is next to config.toml.
+    workspace = os.environ.get("MUSIC_SYNTH_WORKSPACE") or config.get("workspace", "workspace")
+    workspace = (path.parent / workspace).resolve()
+    workspace.mkdir(parents=True, exist_ok=True)
+    config["workspace"] = workspace
+    return config
+
+
+def safe_name(name: str) -> str:
+    if not SAFE_NAME.match(name) or name.endswith(".") or name.split(".")[0].upper() in WINDOWS_RESERVED:
+        raise ToolError(f"unsafe name {name!r}: use letters, digits, '.', '_' or '-' (max 64)")
+    return name
+
+
+def in_range(label: str, value: int | float, low: int | float, high: int | float) -> int | float:
+    if not low <= value <= high:
+        raise ToolError(f"{label} must be between {low} and {high}")
+    return value
+
+
+def build_server(config: dict, public_url: str | None = None) -> MCPServer:
+    workspace: Path = config["workspace"]
+    yue = Yue2(config, workspace / "yue2.log")
+    jobs = JobQueue(workspace, make_runners(config, workspace, yue), config)
+    mcp = MCPServer("music-synth")
+    mcp.jobs, mcp.yue = jobs, yue  # exposed for tests
+    try:
+        yue.start()  # the model loads lazily, so this returns at once; the first song waits for /health
+    except RuntimeError as err:
+        print(f"music-synth: {err}", file=sys.stderr)  # the song job reports it again
+
+    def inside(path: str, must_exist: bool = True) -> Path:
+        resolved = (workspace / path).resolve()
+        if not resolved.is_relative_to(workspace):
+            raise ToolError(f"path {path!r} is outside the workspace")
+        if must_exist and not resolved.is_file():
+            raise ToolError(f"file not found in workspace: {path}")
+        return resolved
+
+    @mcp.tool()
+    def generate_song(style: str, lyrics: str, duration: int, seed: int | None = None,
+                      options: dict | None = None, title: str | None = None) -> dict:
+        """Start a YuE2 song job and return its job_id. style is comma-separated tags (genre, mood, instruments,
+        vocal type, bpm); lyrics may use [verse]/[chorus] tags; duration is the target length in seconds.
+        seed fixes the acoustic noise. options is merged into YuE2's request JSON for any other field, e.g.
+        lm_seed (planning seed), steps, cfg_scale, cot, abc, output_format (mp3, wav16, wav24, wav32), mp3_bitrate,
+        adapters (LoRA); style, lyrics, duration and seed win over options. Reference:
+        https://github.com/ServeurpersoCom/yue2.cpp/blob/master/docs/ARCHITECTURE.md#request-json-reference
+        When done, job_status shows the seeds used (seed, lm_seed), and the song's replay request is saved next to it
+        as song.json. title only names the copy in the output folder. Several calls in a row, or one generate_songs
+        call, queue up and run one after another."""
+        return {"job_id": jobs.submit("generate_song", song_params(style, lyrics, duration, seed, options, title))}
+
+    def song_params(style: str, lyrics: str, duration: int, seed: int | None, options: dict | None,
+                    title: str | None) -> dict:
+        if not (style.strip() or lyrics.strip()) or len(style) > 1000 or len(lyrics) > 10000:
+            raise ToolError("give a style and/or lyrics: style up to 1000 characters, lyrics up to 10000")
+        params = {**(options or {}), "style": style, "lyrics": lyrics,
+                  "duration": in_range("duration", duration, 10, 600)}
+        if seed is not None:
+            params["seed"] = seed
+        if title:
+            params["title"] = title
+        return params
+
+    @mcp.tool()
+    def generate_songs(songs: list[dict]) -> dict:
+        """Queue several YuE2 songs at once and return their job_ids in the same order. Each song takes the same
+        fields as generate_song: style, lyrics, duration, and optional seed, options and title. They run one after
+        another in the background, and a song that fails does not stop the next ones. If any song is invalid,
+        nothing is queued."""
+        prepared = []
+        for i, song in enumerate(songs):
+            try:
+                prepared.append(song_params(str(song.get("style", "")), str(song.get("lyrics", "")),
+                                            song["duration"], song.get("seed"), song.get("options"),
+                                            song.get("title")))
+            except (ToolError, KeyError, TypeError, AttributeError) as err:
+                detail = err if isinstance(err, ToolError) else "needs duration, and style and/or lyrics"
+                raise ToolError(f"songs[{i}]: {detail}") from None
+        return {"job_ids": [jobs.submit("generate_song", params) for params in prepared]}
+
+    @mcp.tool()
+    def train_voice(name: str, clips_dir: str, epochs: int = 300) -> dict:
+        """Start an RVC training job (Applio) on a workspace folder of clean vocal clips.
+        The model lands in models/<name>/<name>.pth and .index."""
+        require_engine(config, "applio")
+        clips = (workspace / clips_dir).resolve()
+        if not clips.is_relative_to(workspace) or not clips.is_dir():
+            raise ToolError(f"clips_dir must be a folder inside the workspace: {clips_dir}")
+        params = {"name": safe_name(name), "clips_dir": str(clips), "epochs": in_range("epochs", epochs, 1, 2000)}
+        return {"job_id": jobs.submit("train_voice", params)}
+
+    @mcp.tool()
+    def convert_voice(input: str, model: str, pitch_shift: int = 0) -> dict:
+        """Start an RVC job that turns a vocal track into the voice of a trained model (semitone pitch_shift)."""
+        require_engine(config, "applio")
+        model_dir = workspace / "models" / safe_name(model)
+        if not (model_dir / f"{model}.pth").is_file() or not (model_dir / f"{model}.index").is_file():
+            raise ToolError(f"model {model!r} not found; train it first with train_voice")
+        params = {"input": str(inside(input)), "model": model,
+                  "pitch_shift": in_range("pitch_shift", pitch_shift, -24, 24)}
+        return {"job_id": jobs.submit("convert_voice", params)}
+
+    @mcp.tool()
+    def separate_stems(input: str) -> dict:
+        """Start a Demucs job that splits a song into vocals.wav and no_vocals.wav."""
+        require_engine(config, "demucs")
+        return {"job_id": jobs.submit("separate_stems", {"input": str(inside(input))})}
+
+    @mcp.tool()
+    def mix(vocals: str, instrumental: str, vocal_gain_db: float = 0.0) -> dict:
+        """Start an ffmpeg job that lays a vocal track over an instrumental."""
+        require_engine(config, "ffmpeg")
+        params = {"vocals": str(inside(vocals)), "instrumental": str(inside(instrumental)),
+                  "vocal_gain_db": in_range("vocal_gain_db", vocal_gain_db, -30, 30)}
+        return {"job_id": jobs.submit("mix", params)}
+
+    @mcp.tool()
+    def put_file(name: str, content_base64: str) -> dict:
+        """Store an input file (e.g. a reference clip) under inputs/ and return its workspace path.
+        name may include sub-folders, e.g. "singer-clips/01.wav"."""
+        # shortcut: base64 in a tool call suits clips of a few MB; add an HTTP upload route for bigger files.
+        parts = [safe_name(part) for part in name.replace("\\", "/").split("/")]
+        target = inside("/".join(["inputs", *parts]), must_exist=False)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            content = base64.b64decode(content_base64, validate=True)
+        except ValueError:
+            raise ToolError("content_base64 is not valid base64") from None
+        target.write_bytes(content)
+        return {"path": target.relative_to(workspace).as_posix()}
+
+    @mcp.tool()
+    def job_status(job_id: str) -> dict:
+        """State (queued/running/done/error), outputs and the log tail of a job. warning is set when the job
+        finished but its outputs could not be copied to the output folder."""
+        return jobs.status(job_id)
+
+    @mcp.tool()
+    def get_file(path: str) -> dict:
+        """Fetch a workspace file: a download URL in HTTP mode, otherwise base64 content (small files only)."""
+        file = inside(path)
+        relative = file.relative_to(workspace).as_posix()
+        if public_url:
+            return {"path": relative, "url": f"{public_url}/files/{relative}"}
+        if file.stat().st_size > MAX_INLINE_BYTES:
+            raise ToolError("file is too large to send inline; run the server with --http to download it")
+        return {"path": relative, "content_base64": base64.b64encode(file.read_bytes()).decode()}
+
+    @mcp.custom_route("/files/{path:path}", methods=["GET"])
+    async def download(request: Request):
+        try:
+            return FileResponse(inside(request.path_params["path"]))
+        except ToolError as err:
+            return PlainTextResponse(str(err), status_code=404)
+
+    return mcp

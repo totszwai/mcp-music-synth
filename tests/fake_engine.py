@@ -1,0 +1,33 @@
+"""Stand-in for Applio, Demucs and ffmpeg: writes a short silent wav where the real engine would."""
+
+import os
+import sys
+import wave
+from pathlib import Path
+
+
+def write_wav(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(8000)
+        out.writeframes(b"\0\0" * 800)
+
+
+engine, args = sys.argv[1], sys.argv[2:]
+print(f"fake {engine} {args}")
+if engine == "applio" and args[0] == "train":
+    name = args[args.index("--model-name") + 1]
+    model_dir = Path(os.environ["APPLIO_LOGS_DIR"]) / name
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / f"{name}_10e_100s.pth").write_bytes(b"pth")
+    (model_dir / f"{name}.index").write_bytes(b"index")
+elif engine == "applio" and args[0] == "infer":
+    write_wav(Path(args[args.index("--output-path") + 1]))
+elif engine == "demucs":
+    stem_dir = Path(args[args.index("-o") + 1]) / "htdemucs" / Path(args[-1]).stem
+    write_wav(stem_dir / "vocals.wav")
+    write_wav(stem_dir / "no_vocals.wav")
+elif engine == "ffmpeg":
+    write_wav(Path(args[-1]))
