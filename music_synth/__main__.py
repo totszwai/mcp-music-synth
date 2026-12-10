@@ -17,7 +17,7 @@ def default_config() -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(prog="mcp-music-synth", description="Music synthesizer MCP server.")
     parser.add_argument("--config", help="config.toml to read (default: $MUSIC_SYNTH_CONFIG, else config.toml in the"
-                        " user config dir: %APPDATA%\\music-synth on Windows, $XDG_CONFIG_HOME/music-synth or"
+                        " user config dir: %%APPDATA%%\\music-synth on Windows, $XDG_CONFIG_HOME/music-synth or"
                         " ~/.config/music-synth elsewhere)")
     parser.add_argument("--http", metavar="HOST[:PORT]", help="serve streamable HTTP instead of stdio")
     args = parser.parse_args()

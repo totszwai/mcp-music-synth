@@ -73,7 +73,7 @@ Each setting is read in this order: the environment variable, then `config.toml`
 | `OUTPUT_DIR`         | `output_dir`        | none (workspace only)   |
 
 - **YuE2 folder** (`YUE2_DIR`): where yue2.cpp is built. Only needed for autostart.
-- **Start YuE2 automatically** (`YUE2_AUTOSTART`, `true`/`false`): run `build/Release/yue-server.exe` (`build/yue-server` elsewhere) from the YuE2 folder with `--host 127.0.0.1 --port <port of YUE2_URL>` plus `YUE2_ARGS`, and stop it when this server exits. It never starts a second server if one already answers. Otherwise start `yue-server` yourself.
+- **Start YuE2 automatically** (`YUE2_AUTOSTART`, `true`, `1`, `yes` or `on`): run `build/Release/yue-server.exe` (`build/yue-server` elsewhere) from the YuE2 folder with `--host 127.0.0.1 --port <port of YUE2_URL>` plus `YUE2_ARGS`, and stop it when this server exits. It never starts a second server if one already answers. Otherwise start `yue-server` yourself.
 - **YuE2 server address** (`YUE2_URL`): where the YuE2 server listens.
 - **YuE2 extra arguments** (`YUE2_ARGS`): command-line flags for yue-server, relative to the YuE2 folder (models, adapters, `--device`).
 - **Output folder** (`OUTPUT_DIR`): each finished job's output files are copied there as `<job id>-<title>.<ext>`, or `<job id>-<file name>.<ext>` without a title (`title` only names this copy). A song's `song.json` replay request is copied next to it. Network shares such as `\\server\share` work if the account running the server can write to them. The local copy in the workspace always stays; if the copy fails, the job is still `done` and `job_status` shows a `warning`.
