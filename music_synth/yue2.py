@@ -18,7 +18,8 @@ DEFAULT_ARGS = ("--model models/YuE2-3B-Q8_0.gguf --vae models/YuE2-Vae-F32.gguf
                 " --transcriber models/SheetSage2-Q8_0.gguf"
                 " --tokenizer models/yue2-mothersuperior-realaudio-tokenizer-v4-Q8_0.gguf --adapters adapters")
 STARTUP_TIMEOUT_S = 300
-JOB_TIMEOUT_S = 3600
+JOB_TIMEOUT_MIN_S = 3600  # a job may always run this long,
+JOB_TIMEOUT_PER_AUDIO_S = 60  # and this long per second of requested audio (150 s of audio: 2.5 hours)
 POLL_S = 2
 
 
@@ -51,6 +52,11 @@ class Yue2:
         self.dir = str(setting(config, "dir", "")).strip()
         self.autostart = bool(self.dir) and setting(config, "autostart", False)
         self.args = shlex.split(str(setting(config, "args", DEFAULT_ARGS)).replace("\\", "/"))
+        timeout = str(setting(config, "job_timeout", "")).strip()
+        try:
+            self.job_timeout = float(timeout) if timeout else None  # seconds; None scales with the duration
+        except ValueError:
+            raise ValueError(f"YUE2_JOB_TIMEOUT must be a number of seconds, not {timeout!r}") from None
         self.log_path = log_path
         self.proc: subprocess.Popen | None = None
         atexit.register(self.stop)
@@ -113,6 +119,10 @@ class Yue2:
                                    " and set YUE2_AUTOSTART=true")
             time.sleep(1)
 
+    def timeout_for(self, request: dict) -> float:
+        """Seconds one song may run: YUE2_JOB_TIMEOUT if set, else it scales with the requested duration."""
+        return self.job_timeout or max(JOB_TIMEOUT_MIN_S, JOB_TIMEOUT_PER_AUDIO_S * float(request.get("duration") or 0))
+
     def generate(self, request: dict, log) -> tuple[bytes, str, bytes | None]:
         """Run one song through the server and return the first track's audio, its file extension and the JSON
         replay request that sits just before it (with the seeds it used), if YuE2 sent one."""
@@ -120,7 +130,8 @@ class Yue2:
         job_id = json.loads(self._request("/synth", {"output_format": "mp3", **request})[1])["id"]
         log(f"YuE2 job {job_id}")
         query = f"/job?id={urllib.parse.quote(job_id)}"
-        deadline = time.time() + JOB_TIMEOUT_S
+        timeout = self.timeout_for(request)
+        deadline = time.time() + timeout
         try:
             while True:
                 status = json.loads(self._request(query)[1])["status"]
@@ -129,7 +140,7 @@ class Yue2:
                 if status != "running":
                     raise RuntimeError(f"YuE2 job {status}; see {self.log_path.name}")
                 if time.time() > deadline:
-                    raise RuntimeError("YuE2 job timed out")
+                    raise RuntimeError(f"YuE2 job timed out after {timeout:.0f} s (set YUE2_JOB_TIMEOUT to change it)")
                 time.sleep(POLL_S)
         except BaseException:
             try:

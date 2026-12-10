@@ -14,6 +14,7 @@ from starlette.testclient import TestClient
 from fake_yue2 import MP3, WAV as SONG_WAV, FakeYue2
 from music_synth.__main__ import default_config
 from music_synth.server import build_server, load_config
+from music_synth.yue2 import Yue2
 
 FAKE = Path(__file__).with_name("fake_engine.py")
 ALL_ENGINES = ("applio", "demucs", "ffmpeg")
@@ -274,6 +275,54 @@ def test_output_folder_failure_is_a_warning(tmp_path, monkeypatch):
     assert status["state"] == "done"
     assert status["warning"].startswith(f"could not copy outputs to output folder {blocker / 'songs'}")
     assert (config["workspace"] / status["outputs"][0]).read_bytes() == MP3
+
+
+def test_relative_output_folder_is_a_warning_and_logged(tmp_path, monkeypatch):
+    monkeypatch.setenv("OUTPUT_DIR", "share-agent")  # no drive / share: it would land in the working folder
+    config = make_config(tmp_path, yue2_url=FakeYue2().url)
+    mcp = build_server(config)
+    status = wait_done(mcp, call(mcp, "generate_song", style="pop", lyrics="", duration=10)["job_id"])
+    assert status["state"] == "done" and "not an absolute path" in status["warning"]
+    assert status["copied_to"] == [] and "not an absolute path" in "\n".join(status["log_tail"])
+
+
+def test_copies_are_listed_and_logged(tmp_path, monkeypatch):
+    monkeypatch.setenv("OUTPUT_DIR", str(tmp_path / "share"))
+    mcp = build_server(make_config(tmp_path, yue2_url=FakeYue2().url))
+    status = wait_done(mcp, call(mcp, "generate_song", style="pop", lyrics="", duration=10)["job_id"])
+    assert status["copied_to"] == [str(tmp_path / "share" / f"{status['job_id']}-song.{ext}") for ext in ("mp3", "json")]
+    assert f"copied song.mp3 -> {status['copied_to'][0]}" in status["log_tail"]
+    assert isinstance(status["log_tail"], list)
+
+
+def test_job_timeout_scales_with_duration_and_env_overrides(tmp_path, monkeypatch):
+    yue = Yue2({}, tmp_path / "yue2.log")
+    assert yue.timeout_for({"duration": 30}) == 3600  # floor
+    assert yue.timeout_for({"duration": 150}) == 9000  # 60 s per second of audio
+    monkeypatch.setenv("YUE2_JOB_TIMEOUT", "120")
+    assert Yue2({}, tmp_path / "yue2.log").timeout_for({"duration": 150}) == 120
+    monkeypatch.setenv("YUE2_JOB_TIMEOUT", "soon")
+    with pytest.raises(ValueError, match="YUE2_JOB_TIMEOUT"):
+        Yue2({}, tmp_path / "yue2.log")
+
+
+def test_finished_job_sends_a_notification(tmp_path):
+    mcp = build_server(make_config(tmp_path, yue2_url=FakeYue2().url))
+    seen = []
+
+    async def run():
+        async def on_log(params):
+            seen.append(params)
+        async with Client(mcp, logging_callback=on_log, mode="legacy") as client:
+            result = await client.call_tool("generate_song", {"style": "pop", "lyrics": "", "duration": 10})
+            job_id = json.loads(result.content[0].text)["job_id"]
+            with anyio.fail_after(10):
+                while not seen:
+                    await anyio.sleep(0.05)
+            return job_id
+    job_id = anyio.run(run)
+    assert seen[0].logger == "music-synth" and seen[0].level == "info"
+    assert seen[0].data["job_id"] == job_id and seen[0].data["state"] == "done"
 
 
 def test_restart_resumes_queued_jobs(tmp_path):

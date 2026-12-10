@@ -7,7 +7,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import FileResponse, PlainTextResponse
@@ -64,8 +64,8 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
         return resolved
 
     @mcp.tool()
-    def generate_song(style: str, lyrics: str, duration: int, seed: int | None = None,
-                      options: dict | None = None, title: str | None = None) -> dict:
+    async def generate_song(ctx: Context, style: str, lyrics: str, duration: int, seed: int | None = None,
+                            options: dict | None = None, title: str | None = None) -> dict:
         """Start a YuE2 song job and return its job_id. style is comma-separated tags (genre, mood, instruments,
         vocal type, bpm); lyrics may use [verse]/[chorus] tags; duration is the target length in seconds.
         seed fixes the acoustic noise. options is merged into YuE2's request JSON for any other field, e.g.
@@ -74,7 +74,9 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
         https://github.com/ServeurpersoCom/yue2.cpp/blob/master/docs/ARCHITECTURE.md#request-json-reference
         When done, job_status shows the seeds used (seed, lm_seed), and the song's replay request is saved next to it
         as song.json. title only names the copy in the output folder. Several calls in a row, or one generate_songs
-        call, queue up and run one after another."""
+        call, queue up and run one after another. When a job ends, a notifications/message (logger "music-synth") with its
+        final state is sent to the connected clients; job_status always works too."""
+        jobs.listen(ctx.session)
         return {"job_id": jobs.submit("generate_song", song_params(style, lyrics, duration, seed, options, title))}
 
     def song_params(style: str, lyrics: str, duration: int, seed: int | None, options: dict | None,
@@ -90,11 +92,12 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
         return params
 
     @mcp.tool()
-    def generate_songs(songs: list[dict]) -> dict:
+    async def generate_songs(ctx: Context, songs: list[dict]) -> dict:
         """Queue several YuE2 songs at once and return their job_ids in the same order. Each song takes the same
         fields as generate_song: style, lyrics, duration, and optional seed, options and title. They run one after
         another in the background, and a song that fails does not stop the next ones. If any song is invalid,
         nothing is queued."""
+        jobs.listen(ctx.session)
         prepared = []
         for i, song in enumerate(songs):
             try:
@@ -158,9 +161,10 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
         return {"path": target.relative_to(workspace).as_posix()}
 
     @mcp.tool()
-    def job_status(job_id: str) -> dict:
-        """State (queued/running/done/error), outputs and the log tail of a job. warning is set when the job
-        finished but its outputs could not be copied to the output folder."""
+    async def job_status(ctx: Context, job_id: str) -> dict:
+        """State (queued/running/done/error), outputs and the log tail (a list of lines) of a job. copied_to lists
+        the files copied to the output folder; warning is set when the job finished but they could not be copied."""
+        jobs.listen(ctx.session)
         return jobs.status(job_id)
 
     @mcp.tool()

@@ -1,5 +1,6 @@
 """Persistent job queue: one worker thread runs one engine job at a time so jobs never share the GPU."""
 
+import asyncio
 import json
 import os
 import queue
@@ -10,12 +11,18 @@ import threading
 import time
 import traceback
 import uuid
+import warnings
 from pathlib import Path
 from typing import Callable
 
+from mcp.server.session import ServerSession
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.shared.exceptions import MCPDeprecationWarning
+
+warnings.filterwarnings("ignore", category=MCPDeprecationWarning)  # we use notifications/message on purpose
 
 LOG_TAIL_LINES = 20
+MAX_LISTENERS = 16
 
 Runner = Callable[[dict, Path, Path], list[str]]  # (params, job_dir, log_path) -> output paths
 
@@ -28,13 +35,16 @@ class JobQueue:
                               or (config or {}).get("output_dir") or "").strip()
         self.runners = runners
         self.lock = threading.Lock()
+        self.listeners: list[tuple[ServerSession, asyncio.AbstractEventLoop]] = []  # clients to tell when a job ends
         self.db = sqlite3.connect(workspace / "jobs.sqlite3", check_same_thread=False)
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, kind TEXT, params TEXT, state TEXT,"
             " outputs TEXT DEFAULT '[]', error TEXT, created REAL, updated REAL)"
         )
-        if "warning" not in {row[1] for row in self.db.execute("PRAGMA table_info(jobs)")}:
-            self.db.execute("ALTER TABLE jobs ADD COLUMN warning TEXT")  # databases from before the output folder
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(jobs)")}
+        for column, ddl in (("warning", "TEXT"), ("copied", "TEXT DEFAULT '[]'")):  # added after the first release
+            if column not in columns:
+                self.db.execute(f"ALTER TABLE jobs ADD COLUMN {column} {ddl}")
         # A job that was running when the server stopped cannot be resumed mid-way.
         self._execute("UPDATE jobs SET state='error', error='interrupted', updated=? WHERE state='running'", time.time())
         self.pending: queue.Queue[str] = queue.Queue()
@@ -57,20 +67,42 @@ class JobQueue:
         self.pending.put(job_id)
         return job_id
 
+    def listen(self, session: ServerSession) -> None:
+        """Remember a client's session (from a tool call) so job_done notices reach it, also for jobs it did not start."""
+        loop = asyncio.get_running_loop()
+        with self.lock:
+            self.listeners = [(s, l) for s, l in self.listeners if s is not session][-(MAX_LISTENERS - 1):]
+            self.listeners.append((session, loop))
+
+    def _announce(self, job_id: str) -> None:
+        """Send a notifications/message (logger "music-synth") with the job's final state to every known client.
+        Best effort: a client that went away is skipped."""
+        status = self.status(job_id)
+        summary = {key: status[key] for key in ("job_id", "kind", "state", "outputs", "error", "warning", "copied_to")}
+        level = "info" if status["state"] == "done" else "error"
+        with self.lock:
+            listeners = list(self.listeners)
+        for session, loop in listeners:
+            try:
+                asyncio.run_coroutine_threadsafe(session.send_log_message(level, summary, logger="music-synth"), loop)
+            except RuntimeError:  # that client's event loop is closed
+                pass
+
     def status(self, job_id: str) -> dict:
         with self.lock:
             row = self.db.execute(
-                "SELECT kind, state, outputs, error, warning FROM jobs WHERE id=?", (job_id,)
+                "SELECT kind, state, outputs, error, warning, copied FROM jobs WHERE id=?", (job_id,)
             ).fetchone()
         if row is None:
             raise ToolError(f"unknown job_id: {job_id}")
-        kind, state, outputs, error, warning = row
+        kind, state, outputs, error, warning, copied = row
         log_path = self.workspace / "jobs" / job_id / "log.txt"
-        log_tail = ""
+        log_tail = []  # a list of lines, so no client has to cope with newlines inside a JSON string
         if log_path.exists():
-            log_tail = "\n".join(log_path.read_text("utf-8", errors="replace").splitlines()[-LOG_TAIL_LINES:])
+            log_tail = log_path.read_text("utf-8", errors="replace").splitlines()[-LOG_TAIL_LINES:]
         status = {"job_id": job_id, "kind": kind, "state": state, "outputs": json.loads(outputs),
-                  "error": error, "warning": warning, "log_tail": log_tail}
+                  "error": error, "warning": warning, "copied_to": json.loads(copied or "[]"),
+                  "log_tail": log_tail}
         replay = self.workspace / "jobs" / job_id / "out" / "song.json"  # YuE2's replay request, saved next to the song
         if replay.is_file():
             request = json.loads(replay.read_text("utf-8"))
@@ -89,31 +121,50 @@ class JobQueue:
             try:
                 params = json.loads(params)
                 outputs = self.runners[kind](params, job_dir, log_path)
-                warning = self._export(job_id, params.get("title"), outputs)
-                self._execute("UPDATE jobs SET state='done', outputs=?, warning=?, updated=? WHERE id=?",
-                              json.dumps(outputs), warning, time.time(), job_id)
+                copied, warning = self._export(job_id, params.get("title"), outputs, log_path)
+                self._execute("UPDATE jobs SET state='done', outputs=?, warning=?, copied=?, updated=? WHERE id=?",
+                              json.dumps(outputs), warning, json.dumps(copied), time.time(), job_id)
             except Exception as err:  # any engine failure ends this job only, never the worker
                 with open(log_path, "a", encoding="utf-8") as log:
                     log.write(traceback.format_exc())
                 self._execute("UPDATE jobs SET state='error', error=?, updated=? WHERE id=?",
                               str(err) or type(err).__name__, time.time(), job_id)
+            self._announce(job_id)
 
-    def _export(self, job_id: str, title: str | None, outputs: list[str]) -> str | None:
+    def _export(self, job_id: str, title: str | None, outputs: list[str], log_path: Path) -> tuple[list[str], str | None]:
         """Copy a finished job's outputs (and a song's song.json) to the output folder as
-        <job id>-<title or file name>.<ext>. Returns a warning instead of raising: the local outputs stay."""
+        <job id>-<title or file name>.<ext>. Returns (files copied, warning) instead of raising: the local outputs
+        stay. Every copy, skip and failure is written to the job log."""
+        copied: list[str] = []
+
+        def log(line: str) -> None:
+            with open(log_path, "a", encoding="utf-8") as out:
+                out.write(line + "\n")
+
         if not self.output_dir:
-            return None
+            log("no output folder configured (OUTPUT_DIR): outputs stay in the workspace")
+            return copied, None
         try:
             target = Path(self.output_dir)
+            if not target.is_absolute():  # a Windows share written with one leading backslash would land on the current drive
+                raise OSError("not an absolute path (a Windows share is \\\\server\\share, with two leading backslashes)")
             target.mkdir(parents=True, exist_ok=True)
             slug = re.sub(r"[^\w-]+", "-", title or "").strip("-_")[:60]
             for relative in outputs:
                 source = self.workspace / relative
                 stem = source.stem if not slug or len(outputs) > 1 else ""  # keep several outputs apart
                 name = "-".join(part for part in (job_id, slug, stem) if part)
-                shutil.copy2(source, target / f"{name}{source.suffix}")
+                files = [(source, target / f"{name}{source.suffix}")]
                 if source.with_suffix(".json").is_file():  # YuE2's replay request, saved next to the song
-                    shutil.copy2(source.with_suffix(".json"), target / f"{name}.json")
-        except OSError as err:
-            return f"could not copy outputs to output folder {self.output_dir}: {err}"
-        return None
+                    files.append((source.with_suffix(".json"), target / f"{name}.json"))
+                for src, dest in files:
+                    shutil.copy2(src, dest)
+                    if not dest.is_file() or dest.stat().st_size != src.stat().st_size:
+                        raise OSError(f"{dest} is missing or incomplete after the copy")
+                    copied.append(str(dest))
+                    log(f"copied {src.name} -> {dest}")
+        except Exception as err:  # a copy problem never fails the job; it shows up as a warning
+            warning = f"could not copy outputs to output folder {self.output_dir}: {err}"
+            log(warning)
+            return copied, warning
+        return copied, None
