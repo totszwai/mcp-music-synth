@@ -27,7 +27,7 @@ def setting(config: dict, name: str, default):
     value = os.environ.get(f"YUE2_{name.upper()}")
     if value is None:
         return config.get("yue2", {}).get(name, default)
-    return value.strip().lower() == "true" if isinstance(default, bool) else value
+    return value.strip().lower() in ("1", "true", "yes", "on") if isinstance(default, bool) else value
 
 
 def parse_result(content_type: str, body: bytes) -> list[tuple[str, bytes]]:
