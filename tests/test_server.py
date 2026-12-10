@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import shlex
 import stat
 import sys
 import time
@@ -24,7 +25,7 @@ ALL_ENGINES = ("applio", "demucs", "ffmpeg")
 def no_settings_env(monkeypatch):
     monkeypatch.setattr("music_synth.yue2.POLL_S", 0.05)
     for name in [n for n in os.environ if n.startswith("YUE2_")
-                 or n in ("OUTPUT_DIR", "MUSIC_SYNTH_WORKSPACE")]:
+                 or n.startswith("DEMUCS_") or n in ("OUTPUT_DIR", "MUSIC_SYNTH_WORKSPACE")]:
         monkeypatch.delenv(name)
 
 
@@ -64,6 +65,10 @@ def run_job(mcp, tool: str, **args) -> list[str]:
     status = wait_done(mcp, call(mcp, tool, **args)["job_id"])
     assert status["state"] == "done", status
     return status["outputs"]
+
+
+def fake_demucs(monkeypatch, mode: str = "demucs") -> None:
+    monkeypatch.setenv("DEMUCS_CMD", f'"{sys.executable}" "{FAKE}" {mode}')
 
 
 WAV = base64.b64encode(b"RIFF fake clip").decode()
@@ -160,10 +165,11 @@ def test_paths_outside_workspace_are_rejected(tmp_path):
     assert http.get("/files/%2E%2E/secret.txt").status_code == 404
 
 
-def test_missing_engine_is_a_clear_tool_error(tmp_path):
+def test_missing_engine_is_a_clear_tool_error(tmp_path, monkeypatch):
+    fake_demucs(monkeypatch)
     mcp = build_server(make_config(tmp_path, engines=()))
     clip = call(mcp, "put_file", name="song.wav", content_base64=WAV)["path"]
-    assert "engine 'demucs' is not configured" in call(mcp, "separate_stems", input=clip)["error"]
+    assert run_job(mcp, "separate_stems", input=clip)  # Demucs needs no config: it runs through uvx
 
     config = make_config(tmp_path)
     config["engines"]["ffmpeg"]["command"] = ["definitely-not-installed-ffmpeg"]
@@ -353,3 +359,53 @@ def test_workspace_env_and_default_config_outside_the_package(tmp_path, monkeypa
     default = default_config()
     assert default == tmp_path / "xdg" / "music-synth" / "config.toml"
     assert not default.is_relative_to(Path(__file__).resolve().parent.parent / "music_synth")
+
+
+def test_separate_stems_by_job_id_and_copies_stems(tmp_path, monkeypatch):
+    out = tmp_path / "share"
+    monkeypatch.setenv("OUTPUT_DIR", str(out))
+    config = make_config(tmp_path, engines=(), yue2_url=FakeYue2().url)
+    mcp = build_server(config)
+    song = wait_done(mcp, call(mcp, "generate_song", style="pop", lyrics="", duration=10)["job_id"])
+    fake_demucs(monkeypatch)
+
+    stems = wait_done(mcp, call(mcp, "separate_stems", input=song["job_id"])["job_id"])
+    assert stems["state"] == "done", stems
+    assert [Path(o).name for o in stems["outputs"]] == ["vocals.wav", "no_vocals.wav"]
+    assert all((config["workspace"] / o).is_file() for o in stems["outputs"])
+    assert sorted(Path(c).name for c in stems["copied_to"]) == [
+        f"{stems['job_id']}-no_vocals.wav", f"{stems['job_id']}-vocals.wav"]
+    log = "\n".join(stems["log_tail"])
+    assert "song.mp3" in log and "--two-stems=vocals" in log  # the song job's output was the input
+
+
+def test_demucs_command_default_override_and_timeout(tmp_path, monkeypatch):
+    from music_synth.engines import DEFAULT_DEMUCS_CMD, demucs_command, demucs_timeout
+
+    assert demucs_command({}) == DEFAULT_DEMUCS_CMD == [
+        "uvx", "--python", "3.11", "--from", "demucs", "--with", "numpy", "demucs"]
+    configured = {"engines": {"demucs": {"command": ["C:/demucs/python.exe", "-m", "demucs"]}}}
+    assert demucs_command(configured) == ["C:/demucs/python.exe", "-m", "demucs"]
+    monkeypatch.setenv("DEMUCS_CMD", '"C:\\tools\\demucs\\python.exe" -m demucs')
+    assert demucs_command(configured) == ["C:/tools/demucs/python.exe", "-m", "demucs"]  # env wins
+    assert demucs_timeout({}) == 1800
+    monkeypatch.setenv("DEMUCS_TIMEOUT", "60")
+    assert demucs_timeout({}) == 60
+
+
+def test_demucs_failure_and_timeout_are_job_errors(tmp_path, monkeypatch):
+    config = make_config(tmp_path, engines=(), yue2_url=FakeYue2().url)
+    mcp = build_server(config)
+    clip = call(mcp, "put_file", name="song.wav", content_base64=WAV)["path"]
+
+    monkeypatch.setenv("DEMUCS_CMD", shlex.join([sys.executable, "-c", "import sys; print('boom: no model', file=sys.stderr); sys.exit(2)"]))
+    failed = wait_done(mcp, call(mcp, "separate_stems", input=clip)["job_id"])
+    assert failed["state"] == "error" and "Demucs exited with code 2" in failed["error"]
+    assert "boom: no model" in failed["error"]
+
+    monkeypatch.setenv("DEMUCS_CMD", shlex.join([sys.executable, "-c", "import time; time.sleep(30)"]))
+    monkeypatch.setenv("DEMUCS_TIMEOUT", "1")
+    slow = wait_done(mcp, call(mcp, "separate_stems", input=clip)["job_id"])
+    assert slow["state"] == "error" and "Demucs timed out after 1 s" in slow["error"]
+
+    assert run_job(mcp, "generate_song", style="pop", lyrics="", duration=10)  # songs are unaffected

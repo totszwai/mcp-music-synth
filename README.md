@@ -8,7 +8,7 @@ A standalone MCP server that lets an agent write songs with [YuE2](https://githu
 | `generate_songs(songs)`                                       | queue several songs at once, returns job_ids  | YuE2           |
 | `train_voice(name, clips_dir, epochs?)`                       | clips → `models/<name>/<name>.pth` + `.index` | RVC via Applio |
 | `convert_voice(input, model, pitch_shift?)`                   | vocal track → that voice                      | RVC via Applio |
-| `separate_stems(input)`                                       | song → `vocals.wav` + `no_vocals.wav`         | Demucs         |
+| `separate_stems(input)`                                       | song (workspace path or song job_id) → `vocals.wav` + `no_vocals.wav` | Demucs |
 | `mix(vocals, instrumental, vocal_gain_db?)`                   | vocal over instrumental                       | ffmpeg         |
 | `put_file(name, content_base64)`                              | upload an input, returns its path             | —              |
 | `job_status(job_id)`                                          | state, outputs, log tail                      | —              |
@@ -72,12 +72,16 @@ Each setting is read in this order: the environment variable, then `config.toml`
 | `YUE2_ARGS`          | `[yue2] args`       | the model flags of the YuE2 README |
 | `OUTPUT_DIR`         | `output_dir`        | none (workspace only)   |
 | `YUE2_JOB_TIMEOUT`   | `[yue2] job_timeout` | 1 hour, or 60 s per second of requested audio if longer (150 s song: 2.5 h) |
+| `DEMUCS_CMD`         | `[engines.demucs] command` | `uvx --python 3.11 --from demucs --with numpy demucs` |
+| `DEMUCS_TIMEOUT`     | `[engines.demucs] timeout` | `1800` (30 min) |
 
 - **YuE2 folder** (`YUE2_DIR`): where yue2.cpp is built. Only needed for autostart.
 - **Start YuE2 automatically** (`YUE2_AUTOSTART`, `true`, `1`, `yes` or `on`): run `build/Release/yue-server.exe` (`build/yue-server` elsewhere) from the YuE2 folder with `--host 127.0.0.1 --port <port of YUE2_URL>` plus `YUE2_ARGS`, and stop it when this server exits. It never starts a second server if one already answers. Otherwise start `yue-server` yourself.
 - **YuE2 server address** (`YUE2_URL`): where the YuE2 server listens.
 - **YuE2 extra arguments** (`YUE2_ARGS`): command-line flags for yue-server, relative to the YuE2 folder (models, adapters, `--device`).
 - **Song time limit** (`YUE2_JOB_TIMEOUT`, seconds): how long one song may run before it fails with `YuE2 job timed out`. Unset, it is the larger of 3600 and 60 × the song's `duration`; a value here applies to every song.
+- **Demucs command** (`DEMUCS_CMD`): the base command that `separate_stems` runs; it adds `--two-stems=vocals -o <job out folder> <song>`. The default runs Demucs through `uvx` in its own Python 3.11 environment, so nothing needs to be installed by hand (`--with numpy` because Demucs imports numpy but does not declare it). The first run downloads Demucs, PyTorch and the model (a few GB). `uvx` must be on the server's PATH, or give its full path here.
+- **Demucs time limit** (`DEMUCS_TIMEOUT`, seconds): how long one stem job may run before it fails with `Demucs timed out`.
 - **Output folder** (`OUTPUT_DIR`): each finished job's output files are copied there as `<job id>-<title>.<ext>`, or `<job id>-<file name>.<ext>` without a title (`title` only names this copy). A song's `song.json` replay request is copied next to it. Network shares such as `\\server\share` work if the account running the server can write to them. The local copy in the workspace always stays; `job_status` lists the copies in `copied_to` (each copy is also logged in the job log). The folder must be an absolute path (a Windows share needs two leading backslashes, `\\server\share`, or forward slashes `//server/share`). If the copy fails, the job is still `done` and `job_status` shows a `warning` and the job log says why.
 
 **Config and workspace location.** `config.toml` is read from, in order: `--config PATH`, `$MUSIC_SYNTH_CONFIG`, then `config.toml` in the user config folder:
@@ -104,7 +108,7 @@ The first song is slow while the models load; the YuE2 server's output goes to `
 Each has its own environment because Applio and Demucs need different torch versions. An engine that isn't configured only fails its own tool, with a message saying what to fix.
 
 - **Applio** (RVC): run `run-install.bat` from a clone of https://github.com/IAHispano/Applio, then `env\python.exe core.py prerequisites`. Point `[engines.applio]` in `config.toml` at `env/python.exe` + `core.py`.
-- **Demucs** (stems): in its own venv, `pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128` then `pip install demucs`. Point `[engines.demucs]` at it.
+- **Demucs** (stems): works out of the box through `uvx` (see `DEMUCS_CMD`). To use your own install instead, make a venv, `pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128` then `pip install demucs`, and point `[engines.demucs]` at it.
 - **ffmpeg**: `winget install Gyan.FFmpeg` (Windows) so `ffmpeg` is on PATH; `[engines.ffmpeg] command = ["ffmpeg"]`.
 
 ## Tests

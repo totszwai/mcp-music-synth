@@ -132,10 +132,30 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
         return {"job_id": jobs.submit("convert_voice", params)}
 
     @mcp.tool()
-    def separate_stems(input: str) -> dict:
-        """Start a Demucs job that splits a song into vocals.wav and no_vocals.wav."""
-        require_engine(config, "demucs")
-        return {"job_id": jobs.submit("separate_stems", {"input": str(inside(input))})}
+    async def separate_stems(ctx: Context, input: str) -> dict:
+        """Start a Demucs job that splits a song into vocals.wav and no_vocals.wav. input is a workspace audio
+        path, or the job_id of a finished song job (its song is used). Demucs runs through uvx in its own Python 3.11
+        environment unless DEMUCS_CMD or [engines.demucs] command says otherwise; the first run downloads it."""
+        jobs.listen(ctx.session)
+        source = None
+        if "/" not in input and "\\" not in input:  # a job_id: split that job's finished song
+            try:
+                status = jobs.status(input)
+                if status["state"] != "done":
+                    raise ToolError(f"job {input} is {status['state']}, not done")
+                outputs = status["outputs"]
+            except ToolError as err:
+                if "unknown job_id" not in str(err):
+                    raise
+                outputs = None
+            if outputs is not None:
+                audio = [o for o in outputs if o.lower().endswith((".mp3", ".wav", ".flac", ".ogg", ".m4a"))]
+                if not audio:
+                    raise ToolError(f"job {input} has no finished audio output")
+                source = workspace / audio[0]
+        if source is None:
+            source = inside(input)
+        return {"job_id": jobs.submit("separate_stems", {"input": str(source)})}
 
     @mcp.tool()
     def mix(vocals: str, instrumental: str, vocal_gain_db: float = 0.0) -> dict:

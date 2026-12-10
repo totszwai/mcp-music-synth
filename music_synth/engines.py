@@ -2,6 +2,7 @@
 versions conflict); songs come from the YuE2 HTTP server."""
 
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -11,6 +12,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 from .yue2 import Yue2
 
 RVC_SAMPLE_RATE = "40000"
+DEFAULT_DEMUCS_CMD = ["uvx", "--python", "3.11", "--from", "demucs", "--with", "numpy", "demucs"]
+DEMUCS_TIMEOUT_S = 1800
 
 
 def require_engine(config: dict, name: str) -> dict:
@@ -37,6 +40,23 @@ def run_engine(config: dict, name: str, args: list[str], log_path: Path, env: di
         )
     if result.returncode != 0:
         raise RuntimeError(f"{name} exited with code {result.returncode}; see log_tail")
+
+
+def demucs_command(config: dict) -> list[str]:
+    """Env DEMUCS_CMD; [engines.demucs] command in config.toml; else Demucs through uvx in its own Python 3.11 env."""
+    override = os.environ.get("DEMUCS_CMD", "").strip()
+    if override:
+        return shlex.split(override.replace("\\", "/"))
+    return list((config.get("engines", {}).get("demucs") or {}).get("command") or DEFAULT_DEMUCS_CMD)
+
+
+def demucs_timeout(config: dict) -> float:
+    value = str(os.environ.get("DEMUCS_TIMEOUT")
+                or (config.get("engines", {}).get("demucs") or {}).get("timeout") or DEMUCS_TIMEOUT_S)
+    try:
+        return float(value)
+    except ValueError:
+        raise ValueError(f"DEMUCS_TIMEOUT must be a number of seconds, not {value!r}") from None
 
 
 def _relative(workspace: Path, paths: list[Path]) -> list[str]:
@@ -102,7 +122,26 @@ def make_runners(config: dict, workspace: Path, yue: Yue2) -> dict:
 
     def separate_stems(params: dict, job_dir: Path, log_path: Path) -> list[str]:
         out_dir = job_dir / "out"
-        run_engine(config, "demucs", ["--two-stems=vocals", "-o", str(out_dir), params["input"]], log_path)
+        command = [*demucs_command(config), "--two-stems=vocals", "-o", str(out_dir), params["input"]]
+        timeout = demucs_timeout(config)
+        with open(log_path, "ab") as log:
+            log.write(f"$ {' '.join(command)}\n".encode())
+            log.flush()
+            proc = subprocess.Popen(
+                command, cwd=(config.get("engines", {}).get("demucs") or {}).get("cwd"),
+                env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"},
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # no console pop-ups on Windows
+            )
+            try:
+                code = proc.wait(timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise RuntimeError(f"Demucs timed out after {timeout:.0f} s (set DEMUCS_TIMEOUT to change it)") from None
+        if code != 0:
+            tail = log_path.read_text("utf-8", errors="replace").splitlines()[-20:]
+            raise RuntimeError(f"Demucs exited with code {code}:\n" + "\n".join(tail))
         stems = [*out_dir.rglob("vocals.wav"), *out_dir.rglob("no_vocals.wav")]
         return _relative(workspace, _require_files(stems, "Demucs"))
 
