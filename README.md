@@ -14,7 +14,7 @@ A standalone MCP server that lets an agent write songs with [YuE2](https://githu
 | `job_status(job_id)`                                          | state, outputs, log tail                      | —              |
 | `get_file(path)`                                              | download URL (HTTP mode) or base64            | —              |
 
-The engine tools return a `job_id` at once. One worker runs jobs one after another in the order they were queued, so jobs never fight over GPU memory, and a job that fails does not stop the next ones. `generate_songs` queues a list of song requests (each with the same fields as `generate_song`) in one call; if any song in the list is invalid, nothing is queued. Jobs live in `<workspace>/jobs.sqlite3`: jobs still queued when the server stops are picked up again when it starts, and a job that was running comes back as `error: interrupted`. All paths are relative to the workspace, and anything outside it is rejected.
+The engine tools return a `job_id` at once. When a job ends, the server also sends an MCP `notifications/message` (logger `music-synth`, data: `job_id`, `state`, `outputs`, `error`, `warning`, `copied_to`) to the clients connected so far (a client that has called a tool); clients that ignore notifications can poll `job_status`, whose `log_tail` is a list of lines. One worker runs jobs one after another in the order they were queued, so jobs never fight over GPU memory, and a job that fails does not stop the next ones. `generate_songs` queues a list of song requests (each with the same fields as `generate_song`) in one call; if any song in the list is invalid, nothing is queued. Jobs live in `<workspace>/jobs.sqlite3`: jobs still queued when the server stops are picked up again when it starts, and a job that was running comes back as `error: interrupted`. All paths are relative to the workspace, and anything outside it is rejected.
 
 ## Install and run
 
@@ -71,12 +71,14 @@ Each setting is read in this order: the environment variable, then `config.toml`
 | `YUE2_URL`           | `[yue2] url`        | `http://127.0.0.1:8087` |
 | `YUE2_ARGS`          | `[yue2] args`       | the model flags of the YuE2 README |
 | `OUTPUT_DIR`         | `output_dir`        | none (workspace only)   |
+| `YUE2_JOB_TIMEOUT`   | `[yue2] job_timeout` | 1 hour, or 60 s per second of requested audio if longer (150 s song: 2.5 h) |
 
 - **YuE2 folder** (`YUE2_DIR`): where yue2.cpp is built. Only needed for autostart.
 - **Start YuE2 automatically** (`YUE2_AUTOSTART`, `true`, `1`, `yes` or `on`): run `build/Release/yue-server.exe` (`build/yue-server` elsewhere) from the YuE2 folder with `--host 127.0.0.1 --port <port of YUE2_URL>` plus `YUE2_ARGS`, and stop it when this server exits. It never starts a second server if one already answers. Otherwise start `yue-server` yourself.
 - **YuE2 server address** (`YUE2_URL`): where the YuE2 server listens.
 - **YuE2 extra arguments** (`YUE2_ARGS`): command-line flags for yue-server, relative to the YuE2 folder (models, adapters, `--device`).
-- **Output folder** (`OUTPUT_DIR`): each finished job's output files are copied there as `<job id>-<title>.<ext>`, or `<job id>-<file name>.<ext>` without a title (`title` only names this copy). A song's `song.json` replay request is copied next to it. Network shares such as `\\server\share` work if the account running the server can write to them. The local copy in the workspace always stays; if the copy fails, the job is still `done` and `job_status` shows a `warning`.
+- **Song time limit** (`YUE2_JOB_TIMEOUT`, seconds): how long one song may run before it fails with `YuE2 job timed out`. Unset, it is the larger of 3600 and 60 × the song's `duration`; a value here applies to every song.
+- **Output folder** (`OUTPUT_DIR`): each finished job's output files are copied there as `<job id>-<title>.<ext>`, or `<job id>-<file name>.<ext>` without a title (`title` only names this copy). A song's `song.json` replay request is copied next to it. Network shares such as `\\server\share` work if the account running the server can write to them. The local copy in the workspace always stays; `job_status` lists the copies in `copied_to` (each copy is also logged in the job log). The folder must be an absolute path (a Windows share needs two leading backslashes, `\\server\share`, or forward slashes `//server/share`). If the copy fails, the job is still `done` and `job_status` shows a `warning` and the job log says why.
 
 **Config and workspace location.** `config.toml` is read from, in order: `--config PATH`, `$MUSIC_SYNTH_CONFIG`, then `config.toml` in the user config folder:
 
