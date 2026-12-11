@@ -12,7 +12,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import FileResponse, PlainTextResponse
 
-from .engines import make_runners, require_engine
+from .engines import Processes, make_runners, require_engine
 from .jobs import JobQueue
 from .yue2 import Yue2
 
@@ -47,7 +47,8 @@ def in_range(label: str, value: int | float, low: int | float, high: int | float
 def build_server(config: dict, public_url: str | None = None) -> MCPServer:
     workspace: Path = config["workspace"]
     yue = Yue2(config, workspace / "yue2.log")
-    jobs = JobQueue(workspace, make_runners(config, workspace, yue), config)
+    processes = Processes()
+    jobs = JobQueue(workspace, make_runners(config, workspace, yue, processes), config, yue, processes)
     mcp = MCPServer("music-synth")
     mcp.jobs, mcp.yue = jobs, yue  # exposed for tests
     try:
@@ -181,8 +182,17 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
         return {"path": target.relative_to(workspace).as_posix()}
 
     @mcp.tool()
+    async def cancel_job(ctx: Context, job_id: str) -> dict:
+        """Cancel a queued or running job. A queued job is dropped before it starts. A running song is canceled in
+        YuE2 (if YuE2 does not accept that, yue-server is stopped and started again when autostart is on). A running
+        stem, voice or mix job has its process tree killed. The job ends as canceled, and the usual completion
+        notice is sent. A job that already finished, or an unknown job_id, is left as it is and reported."""
+        jobs.listen(ctx.session)
+        return jobs.cancel(job_id)
+
+    @mcp.tool()
     async def job_status(ctx: Context, job_id: str) -> dict:
-        """State (queued/running/done/error), outputs and the log tail (a list of lines) of a job. copied_to lists
+        """State (queued/running/done/error/canceled), outputs and the log tail (a list of lines) of a job. copied_to lists
         the files copied to the output folder; warning is set when the job finished but they could not be copied."""
         jobs.listen(ctx.session)
         return jobs.status(job_id)

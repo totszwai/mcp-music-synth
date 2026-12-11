@@ -2,6 +2,9 @@
 versions conflict); songs come from the YuE2 HTTP server."""
 
 import os
+import signal
+import threading
+import time
 import shlex
 import shutil
 import subprocess
@@ -9,11 +12,63 @@ from pathlib import Path
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from .yue2 import Yue2
+from .yue2 import Canceled, Yue2
 
 RVC_SAMPLE_RATE = "40000"
 DEFAULT_DEMUCS_CMD = ["uvx", "--python", "3.11", "--from", "demucs", "--with", "numpy", "demucs"]
 DEMUCS_TIMEOUT_S = 1800
+
+
+class Processes:
+    """The subprocess of the job running now, so cancel_job can kill its whole tree."""
+
+    def __init__(self):
+        self.proc: subprocess.Popen | None = None
+        self.stopping = threading.Event()
+
+    def wait(self, proc: subprocess.Popen, timeout: float | None = None) -> int:
+        self.proc = proc
+        deadline = None if timeout is None else time.monotonic() + timeout
+        try:
+            while True:
+                if self.stopping.is_set():
+                    kill_tree(proc)
+                    raise Canceled("canceled")
+                try:
+                    code = proc.wait(0.2)
+                    if self.stopping.is_set():  # cancel_job killed it
+                        raise Canceled("canceled")
+                    return code
+                except subprocess.TimeoutExpired:
+                    if deadline is not None and time.monotonic() > deadline:
+                        kill_tree(proc)
+                        raise
+        finally:
+            self.proc = None
+
+    def cancel(self) -> None:
+        self.stopping.set()
+        if self.proc:
+            kill_tree(self.proc)
+
+
+def kill_tree(proc: subprocess.Popen) -> None:
+    """Kill a process and its children (uvx starts Demucs as a child)."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # the child is its own session leader
+        except ProcessLookupError:
+            pass
+    try:
+        proc.wait(10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
 
 
 def require_engine(config: dict, name: str) -> dict:
@@ -27,19 +82,22 @@ def require_engine(config: dict, name: str) -> dict:
     return engine
 
 
-def run_engine(config: dict, name: str, args: list[str], log_path: Path, env: dict | None = None) -> None:
+def run_engine(config: dict, name: str, args: list[str], log_path: Path, env: dict | None = None,
+               processes: Processes | None = None) -> None:
     engine = require_engine(config, name)
     child_env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8", **(env or {})}
     with open(log_path, "ab") as log:
         log.write(f"$ {name} {' '.join(args)}\n".encode())
         log.flush()
-        result = subprocess.run(
+        proc = subprocess.Popen(
             [*engine["command"], *args], cwd=engine.get("cwd"), env=child_env,
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # no console pop-ups on Windows
+            start_new_session=os.name != "nt",
         )
-    if result.returncode != 0:
-        raise RuntimeError(f"{name} exited with code {result.returncode}; see log_tail")
+        code = (processes or Processes()).wait(proc)
+    if code != 0:
+        raise RuntimeError(f"{name} exited with code {code}; see log_tail")
 
 
 def demucs_command(config: dict) -> list[str]:
@@ -70,7 +128,8 @@ def _require_files(paths: list[Path], what: str) -> list[Path]:
     return paths
 
 
-def make_runners(config: dict, workspace: Path, yue: Yue2) -> dict:
+def make_runners(config: dict, workspace: Path, yue: Yue2, processes: Processes | None = None) -> dict:
+    processes = processes or Processes()
     def generate_song(params: dict, job_dir: Path, log_path: Path) -> list[str]:
         def log(line: str) -> None:
             with open(log_path, "a", encoding="utf-8") as out:
@@ -98,7 +157,7 @@ def make_runners(config: dict, workspace: Path, yue: Yue2) -> dict:
              "--save-every-epoch", str(min(int(epochs), 100)), "--save-only-latest", "--cleanup", "--gpu", "0"],
         ]
         for step in steps:
-            run_engine(config, "applio", step, log_path, env)
+            run_engine(config, "applio", step, log_path, env, processes)
         weights = sorted((logs_dir / name).glob(f"{name}_*e_*s.pth"), key=lambda p: p.stat().st_mtime)
         _require_files(weights[-1:], "RVC training")
         _require_files([logs_dir / name / f"{name}.index"], "RVC index")
@@ -117,7 +176,7 @@ def make_runners(config: dict, workspace: Path, yue: Yue2) -> dict:
             "--pth-path", str(model_dir / f"{params['model']}.pth"),
             "--index-path", str(model_dir / f"{params['model']}.index"),
             "--pitch", str(params["pitch_shift"]),
-        ], log_path)
+        ], log_path, processes=processes)
         return _relative(workspace, _require_files([output], "RVC conversion"))
 
     def separate_stems(params: dict, job_dir: Path, log_path: Path) -> list[str]:
@@ -132,12 +191,11 @@ def make_runners(config: dict, workspace: Path, yue: Yue2) -> dict:
                 env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"},
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # no console pop-ups on Windows
+                start_new_session=os.name != "nt",
             )
             try:
-                code = proc.wait(timeout)
+                code = processes.wait(proc, timeout)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
                 raise RuntimeError(f"Demucs timed out after {timeout:.0f} s (set DEMUCS_TIMEOUT to change it)") from None
         if code != 0:
             tail = log_path.read_text("utf-8", errors="replace").splitlines()[-20:]
@@ -153,7 +211,7 @@ def make_runners(config: dict, workspace: Path, yue: Yue2) -> dict:
             "-y", "-i", params["instrumental"], "-i", params["vocals"], "-filter_complex",
             f"[1:a]volume={gain}dB[v];[0:a][v]amix=inputs=2:duration=longest:normalize=0[out]",
             "-map", "[out]", str(output),
-        ], log_path)
+        ], log_path, processes=processes)
         return _relative(workspace, _require_files([output], "ffmpeg"))
 
     return {"generate_song": generate_song, "train_voice": train_voice, "convert_voice": convert_voice,

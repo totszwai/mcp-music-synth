@@ -1,12 +1,14 @@
 """YuE2 (yue2.cpp) song engine: an HTTP server we talk to, and optionally start and stop ourselves."""
 
 import atexit
+import contextlib
 import json
 import os
 import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -21,6 +23,10 @@ STARTUP_TIMEOUT_S = 300
 JOB_TIMEOUT_MIN_S = 3600  # a job may always run this long,
 JOB_TIMEOUT_PER_AUDIO_S = 60  # and this long per second of requested audio (150 s of audio: 2.5 hours)
 POLL_S = 2
+
+
+class Canceled(Exception):
+    """The job was stopped by cancel_job."""
 
 
 def setting(config: dict, name: str, default):
@@ -59,6 +65,8 @@ class Yue2:
             raise ValueError(f"YUE2_JOB_TIMEOUT must be a number of seconds, not {timeout!r}") from None
         self.log_path = log_path
         self.proc: subprocess.Popen | None = None
+        self.current_id: str | None = None  # YuE2's id of the song being generated
+        self.stopping = threading.Event()  # set by cancel_job while a song runs
         atexit.register(self.stop)
 
     def _request(self, path: str, body: dict | None = None, timeout: float = 30):
@@ -128,26 +136,33 @@ class Yue2:
         replay request that sits just before it (with the seeds it used), if YuE2 sent one."""
         self.wait_ready()
         job_id = json.loads(self._request("/synth", {"output_format": "mp3", **request})[1])["id"]
+        self.current_id = job_id
         log(f"YuE2 job {job_id}")
         query = f"/job?id={urllib.parse.quote(job_id)}"
         timeout = self.timeout_for(request)
         deadline = time.time() + timeout
         try:
             while True:
+                if self.stopping.is_set():
+                    raise Canceled("canceled")
                 status = json.loads(self._request(query)[1])["status"]
                 if status == "done":
                     break
+                if status == "cancelled" and self.stopping.is_set():
+                    raise Canceled("canceled")
                 if status != "running":
                     raise RuntimeError(f"YuE2 job {status}; see {self.log_path.name}")
                 if time.time() > deadline:
                     raise RuntimeError(f"YuE2 job timed out after {timeout:.0f} s (set YUE2_JOB_TIMEOUT to change it)")
                 time.sleep(POLL_S)
-        except BaseException:
-            try:
-                self._request(f"{query}&cancel=1", {})  # don't leave the GPU busy with an abandoned job
-            except Exception:
-                pass
+        except BaseException as err:
+            if self.stopping.is_set() and not isinstance(err, Canceled):
+                self.stop_synth(job_id, log)  # cancel_job stopped the server under us
+                raise Canceled("canceled") from None
+            self.stop_synth(job_id, log)  # don't leave the GPU busy with an abandoned job
             raise
+        finally:
+            self.current_id = None
         content_type, body = self._request(f"{query}&result=1", timeout=300)
         parts = parse_result(content_type, body)
         for i, (kind, data) in enumerate(parts):
@@ -155,6 +170,37 @@ class Yue2:
                 replay = parts[i - 1][1] if i and parts[i - 1][0] == "application/json" else None
                 return data, ".wav" if kind == "audio/wav" else ".mp3", replay
         raise RuntimeError("YuE2 returned no audio")
+
+    def stop_synth(self, job_id: str, log=None) -> None:
+        """Cancel one YuE2 job with POST /job?id=N&cancel=1. If that fails, kill yue-server and, with autostart,
+        start it again."""
+        try:
+            self._request(f"/job?id={urllib.parse.quote(job_id)}&cancel=1", {})
+            return
+        except Exception as err:
+            if log:
+                log(f"YuE2 cancel failed ({err}); stopping yue-server")
+        self.kill_server()
+
+    def kill_server(self) -> None:
+        """Stop yue-server: the child we started, else the process by name. With autostart, start it again."""
+        if self.proc and self.proc.poll() is None:
+            self.stop()
+        elif os.name == "nt":
+            subprocess.run(["taskkill", "/IM", "yue-server.exe", "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            subprocess.run(["pkill", "-x", "yue-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if self.autostart:
+            with contextlib.suppress(RuntimeError):
+                self.start()
+
+    def cancel_current(self) -> None:
+        """cancel_job on the running song: the poll loop stops, and YuE2 is told to cancel now."""
+        self.stopping.set()
+        if self.current_id:
+            self.stop_synth(self.current_id)
 
 
 def _kill_with_us(proc: subprocess.Popen) -> None:
