@@ -71,9 +71,23 @@ def kill_tree(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
+def applio_engine(config: dict) -> dict:
+    """Env APPLIO_DIR (an Applio clone: env/python.exe + core.py, run from the clone) and APPLIO_CMD (replaces the
+    command); [engines.applio] in config.toml is the fallback."""
+    engine = dict(config.get("engines", {}).get("applio") or {})
+    root = os.environ.get("APPLIO_DIR", "").strip().replace("\\", "/")
+    if root:
+        python = "env/python.exe" if os.name == "nt" else ".venv/bin/python"  # run-install.bat vs run-install.sh
+        engine.update(command=[f"{root}/{python}", f"{root}/core.py"], cwd=root)
+    override = os.environ.get("APPLIO_CMD", "").strip()
+    if override:
+        engine["command"] = shlex.split(override.replace("\\", "/"))
+    return engine
+
+
 def require_engine(config: dict, name: str) -> dict:
     """Return the engine's config, or raise a clear error if it is not set up."""
-    engine = config.get("engines", {}).get(name) or {}
+    engine = applio_engine(config) if name == "applio" else config.get("engines", {}).get(name) or {}
     command = engine.get("command") or []
     if not command:
         raise ToolError(f"engine '{name}' is not configured: set [engines.{name}] command in config.toml")
