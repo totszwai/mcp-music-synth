@@ -133,10 +133,12 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
         return {"job_id": jobs.submit("convert_voice", params)}
 
     @mcp.tool()
-    async def separate_stems(ctx: Context, input: str) -> dict:
+    async def separate_stems(ctx: Context, input: str, model: str | None = None, shifts: int | None = None) -> dict:
         """Start a Demucs job that splits a song into vocals.wav and no_vocals.wav. input is a workspace audio
         path, or the job_id of a finished song job (its song is used). Demucs runs through uvx in its own Python 3.11
-        environment unless DEMUCS_CMD or [engines.demucs] command says otherwise; the first run downloads it."""
+        environment unless DEMUCS_CMD or [engines.demucs] command says otherwise; the first run downloads it.
+        model picks the Demucs model (-n), e.g. htdemucs_ft, which is slower but cleaner; shifts (--shifts) averages
+        that many randomly shifted splits, which is slower too. Unset means Demucs defaults."""
         jobs.listen(ctx.session)
         source = None
         if "/" not in input and "\\" not in input:  # a job_id: split that job's finished song
@@ -156,7 +158,12 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
                 source = workspace / audio[0]
         if source is None:
             source = inside(input)
-        return {"job_id": jobs.submit("separate_stems", {"input": str(source)})}
+        params = {"input": str(source)}
+        if model is not None:
+            params["model"] = safe_name(model)
+        if shifts is not None:
+            params["shifts"] = in_range("shifts", shifts, 0, 10)
+        return {"job_id": jobs.submit("separate_stems", params)}
 
     @mcp.tool()
     def mix(vocals: str, instrumental: str, vocal_gain_db: float = 0.0) -> dict:

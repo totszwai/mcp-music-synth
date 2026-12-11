@@ -8,7 +8,7 @@ A standalone MCP server that lets an agent write songs with [YuE2](https://githu
 | `generate_songs(songs)`                                       | queue several songs at once, returns job_ids  | YuE2           |
 | `train_voice(name, clips_dir, epochs?)`                       | clips → `models/<name>/<name>.pth` + `.index` | RVC via Applio |
 | `convert_voice(input, model, pitch_shift?)`                   | vocal track → that voice                      | RVC via Applio |
-| `separate_stems(input)`                                       | song (workspace path or song job_id) → `vocals.wav` + `no_vocals.wav` | Demucs |
+| `separate_stems(input, model?, shifts?)`                     | song (workspace path or song job_id) → `vocals.wav` + `no_vocals.wav` | Demucs |
 | `mix(vocals, instrumental, vocal_gain_db?)`                   | vocal over instrumental                       | ffmpeg         |
 | `put_file(name, content_base64)`                              | upload an input, returns its path             | —              |
 | `job_status(job_id)`                                          | state, outputs, log tail                      | —              |
