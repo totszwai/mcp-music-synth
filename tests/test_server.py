@@ -485,3 +485,21 @@ def test_failed_yue2_cancel_stops_the_server(tmp_path, monkeypatch):
         time.sleep(0.05)
     assert call(mcp, "cancel_job", job_id=job)["state"] == "canceled"
     assert killed
+
+
+def test_separate_stems_model_and_shifts(tmp_path, monkeypatch):
+    config = make_config(tmp_path, engines=())
+    mcp = build_server(config)
+    clip = call(mcp, "put_file", name="song.wav", content_base64=WAV)["path"]
+    fake_demucs(monkeypatch)
+
+    plain = wait_done(mcp, call(mcp, "separate_stems", input=clip)["job_id"])
+    assert " -n " not in "\n".join(plain["log_tail"]) and "--shifts" not in "\n".join(plain["log_tail"])
+    tuned = wait_done(mcp, call(mcp, "separate_stems", input=clip, model="htdemucs_ft", shifts=2)["job_id"])
+    assert tuned["state"] == "done", tuned
+    assert "--two-stems=vocals -n htdemucs_ft --shifts 2 -o" in "\n".join(tuned["log_tail"])
+    zero = wait_done(mcp, call(mcp, "separate_stems", input=clip, shifts=0)["job_id"])
+    assert "--shifts 0" in "\n".join(zero["log_tail"])
+
+    for bad in ({"model": "../evil"}, {"model": "a b"}, {"shifts": -1}, {"shifts": 11}):
+        assert "error" in call(mcp, "separate_stems", input=clip, **bad), bad

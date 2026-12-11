@@ -181,7 +181,9 @@ def make_runners(config: dict, workspace: Path, yue: Yue2, processes: Processes 
 
     def separate_stems(params: dict, job_dir: Path, log_path: Path) -> list[str]:
         out_dir = job_dir / "out"
-        command = [*demucs_command(config), "--two-stems=vocals", "-o", str(out_dir), params["input"]]
+        extra = ["-n", params["model"]] if params.get("model") else []
+        extra += ["--shifts", str(params["shifts"])] if params.get("shifts") is not None else []
+        command = [*demucs_command(config), "--two-stems=vocals", *extra, "-o", str(out_dir), params["input"]]
         timeout = demucs_timeout(config)
         with open(log_path, "ab") as log:
             log.write(f"$ {' '.join(command)}\n".encode())
