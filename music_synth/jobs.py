@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Callable
 
 from mcp.server.session import ServerSession
+
+from .yue2 import Canceled
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPDeprecationWarning
 
@@ -28,12 +30,16 @@ Runner = Callable[[dict, Path, Path], list[str]]  # (params, job_dir, log_path) 
 
 
 class JobQueue:
-    def __init__(self, workspace: Path, runners: dict[str, Runner], config: dict | None = None):
+    def __init__(self, workspace: Path, runners: dict[str, Runner], config: dict | None = None,
+                 yue=None, processes=None):
         self.workspace = workspace
         # Env OUTPUT_DIR; config.toml's top-level output_dir is the fallback.
         self.output_dir = str(os.environ.get("OUTPUT_DIR")
                               or (config or {}).get("output_dir") or "").strip()
         self.runners = runners
+        self.yue = yue
+        self.processes = processes
+        self.running_id: str | None = None
         self.lock = threading.Lock()
         self.listeners: list[tuple[ServerSession, asyncio.AbstractEventLoop]] = []  # clients to tell when a job ends
         self.db = sqlite3.connect(workspace / "jobs.sqlite3", check_same_thread=False)
@@ -114,7 +120,18 @@ class JobQueue:
             job_id = self.pending.get()
             with self.lock:
                 kind, params = self.db.execute("SELECT kind, params FROM jobs WHERE id=?", (job_id,)).fetchone()
-            self._execute("UPDATE jobs SET state='running', updated=? WHERE id=?", time.time(), job_id)
+            self.running_id = job_id  # before the state turns running, so cancel_job always finds it
+            if self.yue:
+                self.yue.stopping.clear()
+            if self.processes:
+                self.processes.stopping.clear()
+            with self.lock:  # cancel_job may have taken it off the queue after it was put here
+                started = self.db.execute("UPDATE jobs SET state='running', updated=? WHERE id=? AND state='queued'",
+                                          (time.time(), job_id)).rowcount
+                self.db.commit()
+            if not started:
+                self.running_id = None
+                continue
             job_dir = self.workspace / "jobs" / job_id
             job_dir.mkdir(parents=True, exist_ok=True)
             log_path = job_dir / "log.txt"
@@ -122,14 +139,46 @@ class JobQueue:
                 params = json.loads(params)
                 outputs = self.runners[kind](params, job_dir, log_path)
                 copied, warning = self._export(job_id, params.get("title"), outputs, log_path)
-                self._execute("UPDATE jobs SET state='done', outputs=?, warning=?, copied=?, updated=? WHERE id=?",
+                self._execute("UPDATE jobs SET state='done', outputs=?, warning=?, copied=?, updated=? WHERE id=? AND state='running'",
                               json.dumps(outputs), warning, json.dumps(copied), time.time(), job_id)
+            except Canceled:
+                self._execute("UPDATE jobs SET state='canceled', updated=? WHERE id=? AND state='running'",
+                              time.time(), job_id)
             except Exception as err:  # any engine failure ends this job only, never the worker
                 with open(log_path, "a", encoding="utf-8") as log:
                     log.write(traceback.format_exc())
-                self._execute("UPDATE jobs SET state='error', error=?, updated=? WHERE id=?",
+                self._execute("UPDATE jobs SET state='error', error=?, updated=? WHERE id=? AND state='running'",
                               str(err) or type(err).__name__, time.time(), job_id)
+            self.running_id = None
             self._announce(job_id)
+
+    def cancel(self, job_id: str) -> dict:
+        """Stop a queued or running job and mark it canceled. Finished or unknown jobs are left alone."""
+        with self.lock:
+            row = self.db.execute("SELECT state, kind FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if row is None:
+                return {"job_id": job_id, "state": None, "message": f"unknown job_id: {job_id}"}
+            state, kind = row
+            queued = state == "queued" and self.db.execute(
+                "UPDATE jobs SET state='canceled', updated=? WHERE id=? AND state='queued'",
+                (time.time(), job_id)).rowcount == 1
+            self.db.commit()
+            if state == "queued" and not queued:  # the worker started it just now
+                state = "running"
+        if queued:
+            self._announce(job_id)
+            return {"job_id": job_id, "state": "canceled", "message": f"job {job_id} canceled"}
+        if state != "running" or self.running_id != job_id:
+            return {"job_id": job_id, "state": state, "message": f"job {job_id} already {state}"}
+        if kind == "generate_song" and self.yue:
+            self.yue.cancel_current()
+        elif self.processes:
+            self.processes.cancel()
+        deadline = time.time() + 30
+        while self.running_id == job_id and time.time() < deadline:
+            time.sleep(0.05)
+        final = self.status(job_id)["state"]
+        return {"job_id": job_id, "state": final, "message": f"job {job_id} {final}"}
 
     def _export(self, job_id: str, title: str | None, outputs: list[str], log_path: Path) -> tuple[list[str], str | None]:
         """Copy a finished job's outputs (and a song's song.json) to the output folder as

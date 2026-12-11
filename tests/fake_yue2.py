@@ -24,6 +24,7 @@ class FakeYue2(ThreadingHTTPServer):
         super().__init__((host, port), Handler)
         self.fail, self.requests, self.polls, self.format = fail, [], 0, "mp3"
         self.jobs: dict[str, bool] = {}  # job id -> fails
+        self.hold, self.cancels, self.refuse_cancel = False, [], False  # hold: jobs stay running until cancelled
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     @property
@@ -52,6 +53,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, result_body(wav), f"multipart/mixed; boundary={BOUNDARY}")
         elif url.path == "/job":
             srv.polls += 1
+            if srv.hold:
+                status = "cancelled" if query.get("id", [""])[0] in srv.cancels else "running"
+                return self.send(200, json.dumps({"status": status}).encode())
             fail = srv.jobs.get(query.get("id", [""])[0], srv.fail)
             status = "running" if srv.polls < 2 else "failed" if fail else "done"
             self.send(200, json.dumps({"status": status}).encode())
@@ -71,6 +75,13 @@ class Handler(BaseHTTPRequestHandler):
             job_id = f"job{len(self.server.requests)}"
             self.server.jobs[job_id] = self.server.fail or request.get("style") == "fail"
             self.send(200, json.dumps({"id": job_id}).encode())
+        elif urlparse(self.path).path == "/job":
+            query = parse_qs(urlparse(self.path).query)
+            if srv_refuse := self.server.refuse_cancel:
+                return self.send(500, b'{"error":"nope"}')
+            if "cancel" in query:
+                self.server.cancels.append(query.get("id", [""])[0])
+            self.send(200, b'{"status":"running"}')
         else:
             self.send(200, b'{"status":"cancelled"}')
 

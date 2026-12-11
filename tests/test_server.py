@@ -409,3 +409,79 @@ def test_demucs_failure_and_timeout_are_job_errors(tmp_path, monkeypatch):
     assert slow["state"] == "error" and "Demucs timed out after 1 s" in slow["error"]
 
     assert run_job(mcp, "generate_song", style="pop", lyrics="", duration=10)  # songs are unaffected
+
+
+def wait_state(mcp, job_id, *states):
+    for _ in range(200):
+        status = call(mcp, "job_status", job_id=job_id)
+        if status["state"] in states:
+            return status
+        time.sleep(0.05)
+    raise AssertionError(f"job {job_id} never reached {states}")
+
+
+def test_cancel_queued_running_song_and_finished(tmp_path):
+    yue2 = FakeYue2()
+    yue2.hold = True
+    mcp = build_server(make_config(tmp_path, yue2_url=yue2.url))
+    running = call(mcp, "generate_song", style="pop", lyrics="", duration=10)["job_id"]
+    wait_state(mcp, running, "running")
+    queued = call(mcp, "generate_song", style="pop", lyrics="", duration=10)["job_id"]
+
+    assert call(mcp, "cancel_job", job_id=queued)["state"] == "canceled"
+    assert call(mcp, "job_status", job_id=queued)["state"] == "canceled"
+    rows = dict(mcp.jobs.db.execute("SELECT id, state FROM jobs").fetchall())
+    assert rows[queued] == "canceled"
+
+    result = call(mcp, "cancel_job", job_id=running)
+    assert result["state"] == "canceled", result
+    assert set(yue2.cancels) == {"job1"}  # POST /job?id=<YuE2 id>&cancel=1
+    assert wait_state(mcp, running, "canceled")["state"] == "canceled"
+
+    again = call(mcp, "cancel_job", job_id=running)
+    assert again["state"] == "canceled" and "already canceled" in again["message"]
+    unknown = call(mcp, "cancel_job", job_id="nope")
+    assert unknown["state"] is None and "unknown job_id" in unknown["message"]
+
+
+def test_cancel_running_subprocess_kills_the_tree(tmp_path, monkeypatch):
+    marker = tmp_path / "child-alive"
+    script = tmp_path / "engine.py"  # starts a grandchild, like uvx starting Demucs
+    grandchild = f"import time, pathlib; time.sleep(2); pathlib.Path({str(marker)!r}).write_text('x')"
+    script.write_text(f"import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', {grandchild!r}])\ntime.sleep(30)\n")
+    monkeypatch.setenv("DEMUCS_CMD", shlex.join([sys.executable, str(script)]))
+    mcp = build_server(make_config(tmp_path, engines=(), yue2_url=FakeYue2().url))
+    clip = call(mcp, "put_file", name="song.wav", content_base64=WAV)["path"]
+    job = call(mcp, "separate_stems", input=clip)["job_id"]
+    wait_state(mcp, job, "running")
+    time.sleep(0.5)
+    assert call(mcp, "cancel_job", job_id=job)["state"] == "canceled"
+    time.sleep(2.5)
+    assert not marker.exists()  # the grandchild was killed too
+
+
+def test_timeout_cancels_the_yue2_job(tmp_path, monkeypatch):
+    yue2 = FakeYue2()
+    yue2.hold = True
+    monkeypatch.setenv("YUE2_JOB_TIMEOUT", "1")
+    mcp = build_server(make_config(tmp_path, yue2_url=yue2.url))
+    status = wait_done(mcp, call(mcp, "generate_song", style="pop", lyrics="", duration=10)["job_id"])
+    assert status["state"] == "error" and "timed out" in status["error"]
+    assert yue2.cancels == ["job1"]
+
+
+def test_failed_yue2_cancel_stops_the_server(tmp_path, monkeypatch):
+    yue2 = FakeYue2()
+    yue2.hold = True
+    yue2.refuse_cancel = True
+    mcp = build_server(make_config(tmp_path, yue2_url=yue2.url))
+    killed = []
+    monkeypatch.setattr(mcp.yue, "kill_server", lambda: killed.append(True))
+    job = call(mcp, "generate_song", style="pop", lyrics="", duration=10)["job_id"]
+    wait_state(mcp, job, "running")
+    for _ in range(100):
+        if mcp.yue.current_id:
+            break
+        time.sleep(0.05)
+    assert call(mcp, "cancel_job", job_id=job)["state"] == "canceled"
+    assert killed
