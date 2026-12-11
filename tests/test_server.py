@@ -25,7 +25,7 @@ ALL_ENGINES = ("applio", "demucs", "ffmpeg")
 def no_settings_env(monkeypatch):
     monkeypatch.setattr("music_synth.yue2.POLL_S", 0.05)
     for name in [n for n in os.environ if n.startswith("YUE2_")
-                 or n.startswith("DEMUCS_") or n in ("OUTPUT_DIR", "MUSIC_SYNTH_WORKSPACE")]:
+                 or n.startswith(("DEMUCS_", "APPLIO_")) or n in ("OUTPUT_DIR", "MUSIC_SYNTH_WORKSPACE")]:
         monkeypatch.delenv(name)
 
 
@@ -503,3 +503,24 @@ def test_separate_stems_model_and_shifts(tmp_path, monkeypatch):
 
     for bad in ({"model": "../evil"}, {"model": "a b"}, {"shifts": -1}, {"shifts": 11}):
         assert "error" in call(mcp, "separate_stems", input=clip, **bad), bad
+
+
+def test_applio_env_dir_and_command(monkeypatch, tmp_path):
+    from music_synth.engines import applio_engine, require_engine
+
+    configured = {"engines": {"applio": {"command": ["C:/old/python.exe", "C:/old/core.py"], "cwd": "C:/old"}}}
+    assert applio_engine(configured) == configured["engines"]["applio"]
+    monkeypatch.setenv("APPLIO_DIR", "C:\\AI\\Applio")
+    python = "env/python.exe" if os.name == "nt" else ".venv/bin/python"
+    assert applio_engine(configured) == {  # env wins over config.toml
+        "command": [f"C:/AI/Applio/{python}", "C:/AI/Applio/core.py"], "cwd": "C:/AI/Applio"}
+    monkeypatch.setenv("APPLIO_CMD", '"C:\\other\\python.exe" "C:\\other\\core.py"')
+    assert applio_engine(configured) == {
+        "command": ["C:/other/python.exe", "C:/other/core.py"], "cwd": "C:/AI/Applio"}
+
+    clone = tmp_path / "Applio"  # a fake clone: APPLIO_DIR alone configures Applio
+    (clone / python).parent.mkdir(parents=True)
+    (clone / python).write_text("")
+    monkeypatch.delenv("APPLIO_CMD")
+    monkeypatch.setenv("APPLIO_DIR", str(clone))
+    assert require_engine({}, "applio")["cwd"] == str(clone)
