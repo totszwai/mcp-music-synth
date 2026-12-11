@@ -14,7 +14,7 @@ from starlette.responses import FileResponse, PlainTextResponse
 
 from .engines import Processes, make_runners, require_engine
 from .jobs import JobQueue
-from .yue2 import Yue2
+from .yue2 import Yue2, abc_duration
 
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
@@ -64,28 +64,72 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
             raise ToolError(f"file not found in workspace: {path}")
         return resolved
 
+    def audio_source(input: str) -> Path:
+        """A workspace audio path, or the job_id of a finished song job (its song)."""
+        if "/" not in input and "\\" not in input:  # a job_id: use that job's finished song
+            try:
+                status = jobs.status(input)
+                if status["state"] != "done":
+                    raise ToolError(f"job {input} is {status['state']}, not done")
+                outputs = status["outputs"]
+            except ToolError as err:
+                if "unknown job_id" not in str(err):
+                    raise
+                outputs = None
+            if outputs is not None:
+                audio = [o for o in outputs if o.lower().endswith((".mp3", ".wav", ".flac", ".ogg", ".m4a"))]
+                if not audio:
+                    raise ToolError(f"job {input} has no finished audio output")
+                return workspace / audio[0]
+        return inside(input)
+
     @mcp.tool()
-    async def generate_song(ctx: Context, style: str, lyrics: str, duration: int, seed: int | None = None,
-                            options: dict | None = None, title: str | None = None) -> dict:
+    async def generate_song(ctx: Context, style: str, lyrics: str, duration: int | None = None, seed: int | None = None,
+                            options: dict | None = None, title: str | None = None, abc: str | None = None,
+                            cot: str | None = None, adapter: str | None = None) -> dict:
         """Start a YuE2 song job and return its job_id. style is comma-separated tags (genre, mood, instruments,
         vocal type, bpm); lyrics may use [verse]/[chorus] tags; duration is the target length in seconds.
-        seed fixes the acoustic noise. options is merged into YuE2's request JSON for any other field, e.g.
-        lm_seed (planning seed), steps, cfg_scale, cot, abc, output_format (mp3, wav16, wav24, wav32), mp3_bitrate,
-        adapters (LoRA); style, lyrics, duration and seed win over options. Reference:
+        seed fixes the acoustic noise. abc is an ABC score to play (the text, or a workspace path such as the
+        score.abc of an audio_to_abc or song job) instead of letting YuE2 write one; with abc, duration becomes at
+        least the score's length plus 10% and 2 s (max 600), and may be left out. cot is YuE2's planning mode: full
+        (a chord-annotated score, the default), melody (melody only; use a melody score from audio_to_abc) or off
+        (no score). With full or melody the score played is saved as score.abc next to the song, and copied with it.
+        adapter names a LoRA .safetensors file (or folder) in yue-server's --adapters folder, at strength 1.
+        options is merged into YuE2's request JSON for any other field, e.g. lm_seed (planning seed), steps,
+        cfg_scale, output_format (mp3, wav16, wav24, wav32), mp3_bitrate, adapters (several, with a scale); the
+        named parameters win over options. Reference:
         https://github.com/ServeurpersoCom/yue2.cpp/blob/master/docs/ARCHITECTURE.md#request-json-reference
-        When done, job_status shows the seeds used (seed, lm_seed), and the song's replay request is saved next to it
-        as song.json. title only names the copy in the output folder. Several calls in a row, or one generate_songs
-        call, queue up and run one after another. When a job ends, a notifications/message (logger "music-synth") with its
-        final state is sent to the connected clients; job_status always works too."""
+        When done, job_status shows the seeds used (seed, lm_seed) and score, and the song's replay request is saved
+        next to it as song.json. title only names the copy in the output folder. Several calls in a row, or one
+        generate_songs call, queue up and run one after another. When a job ends, a notifications/message (logger
+        "music-synth") with its final state is sent to the connected clients; job_status always works too."""
         jobs.listen(ctx.session)
-        return {"job_id": jobs.submit("generate_song", song_params(style, lyrics, duration, seed, options, title))}
+        return {"job_id": jobs.submit("generate_song", song_params(style, lyrics, duration, seed, options, title,
+                                                                   abc, cot, adapter))}
 
-    def song_params(style: str, lyrics: str, duration: int, seed: int | None, options: dict | None,
-                    title: str | None) -> dict:
+    def song_params(style: str, lyrics: str, duration: int | None, seed: int | None, options: dict | None,
+                    title: str | None, abc: str | None = None, cot: str | None = None,
+                    adapter: str | None = None) -> dict:
         if not (style.strip() or lyrics.strip()) or len(style) > 1000 or len(lyrics) > 10000:
             raise ToolError("give a style and/or lyrics: style up to 1000 characters, lyrics up to 10000")
-        params = {**(options or {}), "style": style, "lyrics": lyrics,
-                  "duration": in_range("duration", duration, 10, 600)}
+        params = {**(options or {}), "style": style, "lyrics": lyrics}
+        if abc:
+            if "\n" not in abc.strip():  # one line: a workspace path
+                abc = inside(abc).read_text("utf-8", errors="replace")
+            budget = abc_duration(abc)
+            if budget <= 2:
+                raise ToolError("abc has no measures: give an ABC score (X:, M:, L:, Q:, K: headers, then bars)")
+            duration = min(600, max(duration or 0, budget))
+            params["abc"] = abc
+        if duration is None:
+            raise ToolError("give a duration in seconds, or an abc score to take it from")
+        params["duration"] = in_range("duration", duration, 10, 600)
+        if cot is not None:
+            if cot not in ("full", "melody", "off"):
+                raise ToolError("cot must be full, melody or off")
+            params["cot"] = cot
+        if adapter:
+            params["adapters"] = [{"name": adapter, "scale": 1.0}]
         if seed is not None:
             params["seed"] = seed
         if title:
@@ -95,7 +139,7 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
     @mcp.tool()
     async def generate_songs(ctx: Context, songs: list[dict]) -> dict:
         """Queue several YuE2 songs at once and return their job_ids in the same order. Each song takes the same
-        fields as generate_song: style, lyrics, duration, and optional seed, options and title. They run one after
+        fields as generate_song: style, lyrics, duration, and optional seed, options, title, abc, cot and adapter. They run one after
         another in the background, and a song that fails does not stop the next ones. If any song is invalid,
         nothing is queued."""
         jobs.listen(ctx.session)
@@ -103,10 +147,10 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
         for i, song in enumerate(songs):
             try:
                 prepared.append(song_params(str(song.get("style", "")), str(song.get("lyrics", "")),
-                                            song["duration"], song.get("seed"), song.get("options"),
-                                            song.get("title")))
+                                            song.get("duration"), song.get("seed"), song.get("options"),
+                                            song.get("title"), song.get("abc"), song.get("cot"), song.get("adapter")))
             except (ToolError, KeyError, TypeError, AttributeError) as err:
-                detail = err if isinstance(err, ToolError) else "needs duration, and style and/or lyrics"
+                detail = err if isinstance(err, ToolError) else "needs duration (or abc), and style and/or lyrics"
                 raise ToolError(f"songs[{i}]: {detail}") from None
         return {"job_ids": [jobs.submit("generate_song", params) for params in prepared]}
 
@@ -140,30 +184,23 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
         model picks the Demucs model (-n), e.g. htdemucs_ft, which is slower but cleaner; shifts (--shifts) averages
         that many randomly shifted splits, which is slower too. Unset means Demucs defaults."""
         jobs.listen(ctx.session)
-        source = None
-        if "/" not in input and "\\" not in input:  # a job_id: split that job's finished song
-            try:
-                status = jobs.status(input)
-                if status["state"] != "done":
-                    raise ToolError(f"job {input} is {status['state']}, not done")
-                outputs = status["outputs"]
-            except ToolError as err:
-                if "unknown job_id" not in str(err):
-                    raise
-                outputs = None
-            if outputs is not None:
-                audio = [o for o in outputs if o.lower().endswith((".mp3", ".wav", ".flac", ".ogg", ".m4a"))]
-                if not audio:
-                    raise ToolError(f"job {input} has no finished audio output")
-                source = workspace / audio[0]
-        if source is None:
-            source = inside(input)
-        params = {"input": str(source)}
+        params = {"input": str(audio_source(input))}
         if model is not None:
             params["model"] = safe_name(model)
         if shifts is not None:
             params["shifts"] = in_range("shifts", shifts, 0, 10)
         return {"job_id": jobs.submit("separate_stems", params)}
+
+    @mcp.tool()
+    async def audio_to_abc(ctx: Context, input: str, mode: str = "full") -> dict:
+        """Start a SheetSage2 job (run by yue-server, which needs --transcriber) that writes the ABC score it hears
+        in a recording as score.abc. input is a workspace audio path, or the job_id of a finished song job. mode full
+        keeps the chord symbols (for cot full), melody keeps only the vocal and instrumental melody (for cot melody).
+        Edit the score if you like, then pass its path as generate_song's abc to render the song again at its full length."""
+        jobs.listen(ctx.session)
+        if mode not in ("full", "melody"):
+            raise ToolError("mode must be full or melody")
+        return {"job_id": jobs.submit("audio_to_abc", {"input": str(audio_source(input)), "mode": mode})}
 
     @mcp.tool()
     def mix(vocals: str, instrumental: str, vocal_gain_db: float = 0.0) -> dict:

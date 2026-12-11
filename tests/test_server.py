@@ -12,7 +12,7 @@ import pytest
 from mcp import Client
 from starlette.testclient import TestClient
 
-from fake_yue2 import MP3, WAV as SONG_WAV, FakeYue2
+from fake_yue2 import MP3, SCORE, WAV as SONG_WAV, FakeYue2
 from music_synth.__main__ import default_config
 from music_synth.server import build_server, load_config
 from music_synth.yue2 import Yue2
@@ -524,3 +524,58 @@ def test_applio_env_dir_and_command(monkeypatch, tmp_path):
     monkeypatch.delenv("APPLIO_CMD")
     monkeypatch.setenv("APPLIO_DIR", str(clone))
     assert require_engine({}, "applio")["cwd"] == str(clone)
+
+
+
+def test_abc_seconds_and_duration_budget():
+    from music_synth.yue2 import abc_duration, abc_seconds
+    assert abc_seconds(SCORE) == 8.0  # 4 bars of 4/4 at a quarter = 120
+    two_voices = ("X:1\nM:3/4\nL:1/8\nQ:1/4=90\nV: Vocal\nV: Ins\nK:G\n% chorus\nV: Vocal\n\"G\"B2 d2 g2|\"D\"a6|\n"
+                  "V: Ins\nZ2|\nM:6/8\nV: Vocal\nd3 B3||\n")
+    assert abs(abc_seconds(two_voices) - 6) < 1e-9  # Vocal: two 3/4 bars and a 6/8 bar at 90 bpm, 2 s each
+    assert abc_seconds("X:1\nM:C\nQ:60\nK:C\nC4 D4|E8\n") == 8.0  # C meter, bare tempo, no closing bar line
+    assert abc_seconds("X:1\nK:C\n") == abc_seconds("") == 0
+    assert abc_duration(SCORE) == 11  # 8 s + 10% + 2 s, rounded up
+
+
+def test_audio_to_abc_and_render_from_the_score(tmp_path, monkeypatch):
+    out = tmp_path / "share"
+    monkeypatch.setenv("OUTPUT_DIR", str(out))
+    yue2 = FakeYue2()
+    config = make_config(tmp_path, engines=(), yue2_url=yue2.url)
+    mcp = build_server(config)
+    workspace = config["workspace"]
+    song = wait_done(mcp, call(mcp, "generate_song", style="pop", lyrics="", duration=10)["job_id"])
+    assert "score" not in song  # no cot sent and the fake plans nothing then
+
+    melody = wait_done(mcp, call(mcp, "audio_to_abc", input=song["job_id"], mode="melody")["job_id"])
+    assert melody["state"] == "done", melody
+    assert melody["outputs"] == [melody["score"]] and melody["score"].endswith("/out/score.abc")
+    assert (workspace / melody["score"]).read_text() == SCORE
+    assert b'name="melody_only"' in yue2.transcribes[0] and MP3 in yue2.transcribes[0]  # the song job's audio
+    assert [Path(c).name for c in melody["copied_to"]] == [f"{melody['job_id']}-score.abc"]
+    full = wait_done(mcp, call(mcp, "audio_to_abc", input=song["outputs"][0])["job_id"])
+    assert (workspace / full["score"]).read_text().endswith('"C"') and b"melody_only" not in yue2.transcribes[1]
+
+    # The score sets the length: 8 s of music -> 11 s, and an explicit longer duration still wins.
+    job = call(mcp, "generate_song", style="pop", lyrics="", abc=melody["score"], cot="melody", adapter="voice.safetensors",
+               title="cover")["job_id"]
+    status = wait_done(mcp, job)
+    assert yue2.requests[-1] == {"output_format": "mp3", "style": "pop", "lyrics": "", "abc": SCORE, "duration": 11, "cot": "melody",
+                                 "adapters": [{"name": "voice.safetensors", "scale": 1.0}]}
+    assert (workspace / status["score"]).read_text() == SCORE
+    assert sorted(Path(c).name for c in status["copied_to"]) == [f"{job}-cover.abc", f"{job}-cover.json", f"{job}-cover.mp3"]
+    wait_done(mcp, call(mcp, "generate_song", style="pop", lyrics="", duration=40, abc=SCORE)["job_id"])
+    assert yue2.requests[-1]["duration"] == 40 and yue2.requests[-1]["abc"] == SCORE
+
+    # cot full with no abc: YuE2 writes the plan, and it is saved next to the song.
+    planned = wait_done(mcp, call(mcp, "generate_song", style="pop", lyrics="", duration=10, cot="full")["job_id"])
+    assert (workspace / planned["score"]).read_text() == SCORE
+
+    assert "cot must be" in call(mcp, "generate_song", style="pop", lyrics="", duration=10, cot="half")["error"]
+    assert "give a duration" in call(mcp, "generate_song", style="pop", lyrics="")["error"]
+    assert "no measures" in call(mcp, "generate_song", style="pop", lyrics="", abc="X:1\nK:C\n")["error"]
+    assert "mode must be" in call(mcp, "audio_to_abc", input=song["job_id"], mode="drums")["error"]
+    assert "outside the workspace" in call(mcp, "generate_song", style="pop", lyrics="", abc="../x.abc")["error"]
+    batch = call(mcp, "generate_songs", songs=[{"style": "pop", "abc": SCORE}])
+    assert wait_done(mcp, batch["job_ids"][0])["state"] == "done" and yue2.requests[-1]["duration"] == 11

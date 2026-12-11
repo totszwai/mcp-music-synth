@@ -113,6 +113,9 @@ class JobQueue:
         if replay.is_file():
             request = json.loads(replay.read_text("utf-8"))
             status.update({key: request[key] for key in ("seed", "lm_seed") if key in request})
+        score = self.workspace / "jobs" / job_id / "out" / "score.abc"
+        if score.is_file():
+            status["score"] = score.relative_to(self.workspace).as_posix()
         return status
 
     def _work(self) -> None:
@@ -170,7 +173,7 @@ class JobQueue:
             return {"job_id": job_id, "state": "canceled", "message": f"job {job_id} canceled"}
         if state != "running" or self.running_id != job_id:
             return {"job_id": job_id, "state": state, "message": f"job {job_id} already {state}"}
-        if kind == "generate_song" and self.yue:
+        if kind in ("generate_song", "audio_to_abc") and self.yue:
             self.yue.cancel_current()
         elif self.processes:
             self.processes.cancel()
@@ -181,7 +184,7 @@ class JobQueue:
         return {"job_id": job_id, "state": final, "message": f"job {job_id} {final}"}
 
     def _export(self, job_id: str, title: str | None, outputs: list[str], log_path: Path) -> tuple[list[str], str | None]:
-        """Copy a finished job's outputs (and a song's song.json) to the output folder as
+        """Copy a finished job's outputs (and a song's song.json and score.abc) to the output folder as
         <job id>-<title or file name>.<ext>. Returns (files copied, warning) instead of raising: the local outputs
         stay. Every copy, skip and failure is written to the job log."""
         copied: list[str] = []
@@ -204,8 +207,9 @@ class JobQueue:
                 stem = source.stem if not slug or len(outputs) > 1 else ""  # keep several outputs apart
                 name = "-".join(part for part in (job_id, slug, stem) if part)
                 files = [(source, target / f"{name}{source.suffix}")]
-                if source.with_suffix(".json").is_file():  # YuE2's replay request, saved next to the song
-                    files.append((source.with_suffix(".json"), target / f"{name}.json"))
+                for extra in (source.with_suffix(".json"), source.parent / "score.abc"):  # a song's replay request and score
+                    if extra != source and extra.is_file():
+                        files.append((extra, target / f"{name}{extra.suffix}"))
                 for src, dest in files:
                     shutil.copy2(src, dest)
                     if not dest.is_file() or dest.stat().st_size != src.stat().st_size:

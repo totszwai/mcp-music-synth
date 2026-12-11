@@ -1,6 +1,7 @@
 """Engine runners. Applio, Demucs and ffmpeg are subprocesses (the first two in their own venv, since their torch
 versions conflict); songs come from the YuE2 HTTP server."""
 
+import json
 import os
 import signal
 import threading
@@ -144,18 +145,29 @@ def _require_files(paths: list[Path], what: str) -> list[Path]:
 
 def make_runners(config: dict, workspace: Path, yue: Yue2, processes: Processes | None = None) -> dict:
     processes = processes or Processes()
-    def generate_song(params: dict, job_dir: Path, log_path: Path) -> list[str]:
+    def logger(log_path: Path):
         def log(line: str) -> None:
             with open(log_path, "a", encoding="utf-8") as out:
                 out.write(line + "\n")
+        return log
 
-        audio, extension, replay = yue.generate({k: v for k, v in params.items() if k != "title"}, log)
+    def generate_song(params: dict, job_dir: Path, log_path: Path) -> list[str]:
+        audio, extension, replay = yue.generate({k: v for k, v in params.items() if k != "title"}, logger(log_path))
         song = job_dir / "out" / f"song{extension}"
         song.parent.mkdir(parents=True, exist_ok=True)
         song.write_bytes(audio)
         if replay is not None:
             song.with_suffix(".json").write_bytes(replay)  # replay request: resubmit it through options to reproduce
+            score = json.loads(replay).get("abc")
+            if score:  # the score it played (cot full or melody): edit it and pass it back as abc
+                (song.parent / "score.abc").write_text(score, "utf-8")
         return _relative(workspace, [song])
+
+    def audio_to_abc(params: dict, job_dir: Path, log_path: Path) -> list[str]:
+        score = job_dir / "out" / "score.abc"
+        score.parent.mkdir(parents=True, exist_ok=True)
+        score.write_text(yue.transcribe(Path(params["input"]), params["mode"] == "melody", logger(log_path)), "utf-8")
+        return _relative(workspace, [score])
 
     def train_voice(params: dict, job_dir: Path, log_path: Path) -> list[str]:
         name = params["name"]
@@ -230,5 +242,5 @@ def make_runners(config: dict, workspace: Path, yue: Yue2, processes: Processes 
         ], log_path, processes=processes)
         return _relative(workspace, _require_files([output], "ffmpeg"))
 
-    return {"generate_song": generate_song, "train_voice": train_voice, "convert_voice": convert_voice,
-            "separate_stems": separate_stems, "mix": mix}
+    return {"generate_song": generate_song, "audio_to_abc": audio_to_abc, "train_voice": train_voice,
+            "convert_voice": convert_voice, "separate_stems": separate_stems, "mix": mix}
