@@ -3,6 +3,7 @@
 import atexit
 import contextlib
 import json
+import math
 import os
 import re
 import shlex
@@ -13,6 +14,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 DEFAULT_URL = "http://127.0.0.1:8087"
@@ -35,6 +37,42 @@ def setting(config: dict, name: str, default):
     if value is None:
         return config.get("yue2", {}).get(name, default)
     return value.strip().lower() in ("1", "true", "yes", "on") if isinstance(default, bool) else value
+
+
+def abc_seconds(abc: str) -> float:
+    """Playing time of an ABC score, its longest voice: bars (Z<n> is n bars of rest) x meter (M:) / tempo (Q:)."""
+    # shortcut: inline [M:]/[Q:] fields and repeats (:|) are not counted; SheetSage2 and YuE2 scores use neither.
+    meter, wholes_per_s, voice, totals = 1.0, 0.5, "", {}
+    for line in abc.splitlines():
+        line = line.split("%")[0].strip()
+        field = re.match(r"^([A-Za-z]):\s*(.*)$", line)
+        if field:
+            name, value = field.groups()
+            if name == "M":
+                fraction = re.match(r"(\d+)\s*/\s*(\d+)", value)
+                meter = int(fraction[1]) / int(fraction[2]) if fraction else 1.0  # C and C| are a whole note too
+            elif name == "Q":
+                tempo = re.search(r"(?:(\d+)\s*/\s*(\d+)\s*=\s*)?(\d+(?:\.\d+)?)\s*$", value)
+                if tempo:
+                    beat = int(tempo[1]) / int(tempo[2]) if tempo[1] else 0.25
+                    wholes_per_s = float(tempo[3]) * beat / 60
+            elif name == "V":
+                voice = (value.split() or [""])[0]
+            continue
+        bars = 0
+        for bar in re.split(r"\|+", re.sub(r'"[^"]*"', "", line)):  # chord symbols may hold any character
+            bar = bar.strip(" :[]")
+            rest = re.fullmatch(r"Z(\d*)", bar)
+            bars += int(rest[1] or 1) if rest else 1 if bar else 0
+        if bars and wholes_per_s > 0:
+            totals[voice] = totals.get(voice, 0.0) + bars * meter / wholes_per_s
+    return max(totals.values(), default=0.0)
+
+
+def abc_duration(abc: str) -> int:
+    """Render length for a score: its playing time plus 10% headroom and a 2 s tail, like ComfyUI-YuE2's
+    duration budget, so the song is not cut before the score ends."""
+    return math.ceil(abc_seconds(abc) * 1.1 + 2)
 
 
 def parse_result(content_type: str, body: bytes) -> list[tuple[str, bytes]]:
@@ -69,10 +107,11 @@ class Yue2:
         self.stopping = threading.Event()  # set by cancel_job while a song runs
         atexit.register(self.stop)
 
-    def _request(self, path: str, body: dict | None = None, timeout: float = 30):
-        request = urllib.request.Request(
-            self.url + path, data=None if body is None else json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"} if body is not None else {})
+    def _request(self, path: str, body: dict | bytes | None = None, timeout: float = 30,
+                 content_type: str = "application/json"):
+        data = body if isinstance(body, bytes) or body is None else json.dumps(body).encode()
+        request = urllib.request.Request(self.url + path, data=data,
+                                         headers={"Content-Type": content_type} if body is not None else {})
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return response.headers.get("Content-Type", ""), response.read()
@@ -131,15 +170,14 @@ class Yue2:
         """Seconds one song may run: YUE2_JOB_TIMEOUT if set, else it scales with the requested duration."""
         return self.job_timeout or max(JOB_TIMEOUT_MIN_S, JOB_TIMEOUT_PER_AUDIO_S * float(request.get("duration") or 0))
 
-    def generate(self, request: dict, log) -> tuple[bytes, str, bytes | None]:
-        """Run one song through the server and return the first track's audio, its file extension and the JSON
-        replay request that sits just before it (with the seeds it used), if YuE2 sent one."""
+    def _run(self, path: str, body: dict | bytes, timeout: float, log,
+             content_type: str = "application/json") -> tuple[str, bytes]:
+        """Submit one YuE2 job, poll it until it is done (cancel_job and the timeout stop it) and fetch its result."""
         self.wait_ready()
-        job_id = json.loads(self._request("/synth", {"output_format": "mp3", **request})[1])["id"]
+        job_id = json.loads(self._request(path, body, content_type=content_type)[1])["id"]
         self.current_id = job_id
         log(f"YuE2 job {job_id}")
         query = f"/job?id={urllib.parse.quote(job_id)}"
-        timeout = self.timeout_for(request)
         deadline = time.time() + timeout
         try:
             while True:
@@ -163,13 +201,31 @@ class Yue2:
             raise
         finally:
             self.current_id = None
-        content_type, body = self._request(f"{query}&result=1", timeout=300)
+        return self._request(f"{query}&result=1", timeout=300)
+
+    def generate(self, request: dict, log) -> tuple[bytes, str, bytes | None]:
+        """Run one song through the server and return the first track's audio, its file extension and the JSON
+        replay request that sits just before it (with the seeds and the score it used), if YuE2 sent one."""
+        content_type, body = self._run("/synth", {"output_format": "mp3", **request}, self.timeout_for(request), log)
         parts = parse_result(content_type, body)
         for i, (kind, data) in enumerate(parts):
             if kind.startswith("audio/"):  # the first track's audio; its replay request is the JSON part before it
                 replay = parts[i - 1][1] if i and parts[i - 1][0] == "application/json" else None
                 return data, ".wav" if kind == "audio/wav" else ".mp3", replay
         raise RuntimeError("YuE2 returned no audio")
+
+    def transcribe(self, audio: Path, melody_only: bool, log) -> str:
+        """Run SheetSage2 on a recording (POST /transcribe, served when yue-server has --transcriber) and return
+        the ABC score it hears; melody_only drops the chord symbols."""
+        boundary = uuid.uuid4().hex.encode()
+        fields = [b'Content-Disposition: form-data; name="audio"; filename="audio' + audio.suffix.encode()
+                  + b'"\r\nContent-Type: application/octet-stream\r\n\r\n' + audio.read_bytes()]
+        if melody_only:  # yue-server only checks that the field is there
+            fields.append(b'Content-Disposition: form-data; name="melody_only"\r\n\r\n1')
+        data = b"".join(b"--" + boundary + b"\r\n" + field + b"\r\n" for field in fields) + b"--" + boundary + b"--\r\n"
+        _, body = self._run("/transcribe", data, self.timeout_for({}), log,
+                            "multipart/form-data; boundary=" + boundary.decode())
+        return json.loads(body)["abc"]
 
     def stop_synth(self, job_id: str, log=None) -> None:
         """Cancel one YuE2 job with POST /job?id=N&cancel=1. If that fails, kill yue-server and, with autostart,

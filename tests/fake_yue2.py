@@ -1,4 +1,4 @@
-"""Stand-in for yue-server: /health, /synth, /job. Importable for tests, or run as a script like the real binary."""
+"""Stand-in for yue-server: /health, /synth, /transcribe, /job. Importable for tests, or run as a script like the real binary."""
 
 import argparse
 import json
@@ -9,11 +9,16 @@ from urllib.parse import parse_qs, urlparse
 MP3 = b"ID3\r\n\r\n\x00\xff--" * 3  # binary, with CRLFs and dashes inside
 WAV = b"RIFF\x00\x00\x00\x00WAVEfmt "
 BOUNDARY = "yue2-batch-boundary"
+SCORE = "X:1\nM:4/4\nL:1/8\nQ:1/4=120\nV: Vocal\nK:C\nCDEF GABc|Z3|\n"  # 4 bars of 4/4 at 120 bpm: 8 s
 
 
-def result_body(wav: bool = False) -> bytes:
+def result_body(wav: bool = False, request: dict | None = None) -> bytes:
     audio = (b"audio/wav", WAV) if wav else (b"audio/mpeg", MP3)
-    parts = [(b"application/json", b'{"seed":11,"lm_seed":22}'), audio, (b"application/octet-stream", b"\0\0\0\0"),
+    replay = {"seed": 11, "lm_seed": 22}
+    request = request or {}
+    if request.get("abc") or request.get("cot") in ("full", "melody"):  # the real server always plans unless cot is off
+        replay["abc"] = request.get("abc") or SCORE
+    parts = [(b"application/json", json.dumps(replay, separators=(",", ":")).encode()), audio, (b"application/octet-stream", b"\0\0\0\0"),
              (b"application/json", b'{"seed":2}'), (b"audio/mpeg", b"second track")]
     return b"".join(b"--" + BOUNDARY.encode() + b"\r\nContent-Type: " + kind + b"\r\n\r\n" + data + b"\r\n"
                     for kind, data in parts) + b"--" + BOUNDARY.encode() + b"--\r\n"
@@ -24,6 +29,7 @@ class FakeYue2(ThreadingHTTPServer):
         super().__init__((host, port), Handler)
         self.fail, self.requests, self.polls, self.format = fail, [], 0, "mp3"
         self.jobs: dict[str, bool] = {}  # job id -> fails
+        self.transcribes: list[bytes] = []  # bodies of POST /transcribe
         self.hold, self.cancels, self.refuse_cancel = False, [], False  # hold: jobs stay running until cancelled
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -49,8 +55,13 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/health":
             self.send(200, b'{"status":"ok"}')
         elif url.path == "/job" and "result" in query:
+            job_id = query.get("id", [""])[0]
+            if job_id.startswith("abc"):
+                melody = b'name="melody_only"' in srv.transcribes[int(job_id[3:]) - 1]
+                return self.send(200, json.dumps({"abc": SCORE + ("" if melody else '"C"')}).encode())
             wav = srv.format.startswith("wav")
-            self.send(200, result_body(wav), f"multipart/mixed; boundary={BOUNDARY}")
+            self.send(200, result_body(wav, srv.requests[-1] if srv.requests else None),
+                      f"multipart/mixed; boundary={BOUNDARY}")
         elif url.path == "/job":
             srv.polls += 1
             if srv.hold:
@@ -75,6 +86,11 @@ class Handler(BaseHTTPRequestHandler):
             job_id = f"job{len(self.server.requests)}"
             self.server.jobs[job_id] = self.server.fail or request.get("style") == "fail"
             self.send(200, json.dumps({"id": job_id}).encode())
+        elif urlparse(self.path).path == "/transcribe":
+            if not self.headers.get("Content-Type", "").startswith("multipart/form-data") or b'name="audio"' not in body:
+                return self.send(400, b'{"error":"multipart audio part required"}')
+            self.server.transcribes.append(body)
+            self.send(200, json.dumps({"id": f"abc{len(self.server.transcribes)}"}).encode())
         elif urlparse(self.path).path == "/job":
             query = parse_qs(urlparse(self.path).query)
             if srv_refuse := self.server.refuse_cancel:
