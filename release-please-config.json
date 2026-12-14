@@ -1,0 +1,11 @@
+{
+  "bootstrap-sha": "d60c48664900fbfdd0b3b77078c0451e4683f295",
+  "include-v-in-tag": true,
+  "include-component-in-tag": false,
+  "packages": {
+    ".": {
+      "release-type": "python",
+      "package-name": "mcp-music-synth"
+    }
+  }
+}
