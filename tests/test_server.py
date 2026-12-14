@@ -579,3 +579,24 @@ def test_audio_to_abc_and_render_from_the_score(tmp_path, monkeypatch):
     assert "outside the workspace" in call(mcp, "generate_song", style="pop", lyrics="", abc="../x.abc")["error"]
     batch = call(mcp, "generate_songs", songs=[{"style": "pop", "abc": SCORE}])
     assert wait_done(mcp, batch["job_ids"][0])["state"] == "done" and yue2.requests[-1]["duration"] == 11
+
+
+def test_convert_voice_f0_method_index_rate_and_protect(tmp_path):
+    mcp = build_server(make_config(tmp_path))
+    clip = call(mcp, "put_file", name="singer-clips/01.wav", content_base64=WAV)["path"]
+    run_job(mcp, "train_voice", name="singer", clips_dir="inputs/singer-clips", epochs=10)
+
+    def convert_log(**options):
+        status = wait_done(mcp, call(mcp, "convert_voice", input=clip, model="singer", **options)["job_id"])
+        assert status["state"] == "done", status
+        return "\n".join(status["log_tail"])
+
+    plain = convert_log()
+    assert "--pitch 0" in plain
+    assert not any(flag in plain for flag in ("--f0-method", "--index-rate", "--protect"))
+    tuned = convert_log(f0_method="fcpe", index_rate=0.5, protect=0)
+    assert "--f0-method fcpe --index-rate 0.5 --protect 0" in tuned
+    assert "--f0-method hybrid[crepe+rmvpe]" in convert_log(f0_method="hybrid[crepe+rmvpe]")
+
+    for bad in ({"f0_method": "crepe-tiny"}, {"index_rate": 1.5}, {"index_rate": -0.1}, {"protect": 0.6}):
+        assert "error" in call(mcp, "convert_voice", input=clip, model="singer", **bad), bad

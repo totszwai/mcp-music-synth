@@ -19,6 +19,8 @@ from .yue2 import Yue2, abc_duration
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 MAX_INLINE_BYTES = 8 * 1024 * 1024
+F0_METHODS = ("crepe", "rmvpe", "fcpe", "hybrid[crepe+rmvpe]", "hybrid[crepe+fcpe]", "hybrid[rmvpe+fcpe]",
+              "hybrid[crepe+rmvpe+fcpe]")  # Applio core.py infer --f0-method choices
 
 
 def load_config(path: str | Path) -> dict:
@@ -166,14 +168,27 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
         return {"job_id": jobs.submit("train_voice", params)}
 
     @mcp.tool()
-    def convert_voice(input: str, model: str, pitch_shift: int = 0) -> dict:
-        """Start an RVC job that turns a vocal track into the voice of a trained model (semitone pitch_shift)."""
+    def convert_voice(input: str, model: str, pitch_shift: int = 0, f0_method: str | None = None,
+                      index_rate: float | None = None, protect: float | None = None) -> dict:
+        """Start an RVC job that turns a vocal track into the voice of a trained model (semitone pitch_shift).
+        f0_method is Applio's pitch extractor: crepe, rmvpe (Applio's default), fcpe, or a hybrid such as
+        hybrid[crepe+rmvpe], hybrid[crepe+fcpe], hybrid[rmvpe+fcpe] or hybrid[crepe+rmvpe+fcpe]; try another one if
+        notes come out an octave off. index_rate (0 to 1) sets how much the model's index shapes the voice, and
+        protect (0 to 0.5) keeps consonants and breaths from artifacts. Unset means Applio defaults."""
         require_engine(config, "applio")
         model_dir = workspace / "models" / safe_name(model)
         if not (model_dir / f"{model}.pth").is_file() or not (model_dir / f"{model}.index").is_file():
             raise ToolError(f"model {model!r} not found; train it first with train_voice")
         params = {"input": str(inside(input)), "model": model,
                   "pitch_shift": in_range("pitch_shift", pitch_shift, -24, 24)}
+        if f0_method is not None:
+            if f0_method not in F0_METHODS:
+                raise ToolError(f"f0_method must be one of {', '.join(F0_METHODS)}")
+            params["f0_method"] = f0_method
+        if index_rate is not None:
+            params["index_rate"] = in_range("index_rate", index_rate, 0, 1)
+        if protect is not None:
+            params["protect"] = in_range("protect", protect, 0, 0.5)
         return {"job_id": jobs.submit("convert_voice", params)}
 
     @mcp.tool()
