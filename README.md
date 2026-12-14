@@ -141,6 +141,10 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
+## Releases
+
+[release-please](https://github.com/googleapis/release-please) handles versions. After each merge to `main`, it opens or updates a release PR that bumps the version in `pyproject.toml` and updates `CHANGELOG.md`, based on the merged PR titles: `fix:` bumps the patch number, `feat:` bumps the minor number, and `feat!:` or a `BREAKING CHANGE:` footer bumps the major number (the minor number while the version is below 1.0.0). Merging that release PR creates the `vX.Y.Z` tag and the GitHub release. Because PRs are squash-merged, give each PR a conventional-commit title; the `pr-title` check flags titles that aren't.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
