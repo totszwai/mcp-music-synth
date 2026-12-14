@@ -174,6 +174,7 @@ class Yue2:
              content_type: str = "application/json") -> tuple[str, bytes]:
         """Submit one YuE2 job, poll it until it is done (cancel_job and the timeout stop it) and fetch its result."""
         self.wait_ready()
+        log_start = self.log_path.stat().st_size if self.log_path.exists() else 0
         job_id = json.loads(self._request(path, body, content_type=content_type)[1])["id"]
         self.current_id = job_id
         log(f"YuE2 job {job_id}")
@@ -189,7 +190,7 @@ class Yue2:
                 if status == "cancelled" and self.stopping.is_set():
                     raise Canceled("canceled")
                 if status != "running":
-                    raise RuntimeError(f"YuE2 job {status}; see {self.log_path.name}")
+                    raise RuntimeError(self._too_long(log_start) or f"YuE2 job {status}; see {self.log_path.name}")
                 if time.time() > deadline:
                     raise RuntimeError(f"YuE2 job timed out after {timeout:.0f} s (set YUE2_JOB_TIMEOUT to change it)")
                 time.sleep(POLL_S)
@@ -202,6 +203,23 @@ class Yue2:
         finally:
             self.current_id = None
         return self._request(f"{query}&result=1", timeout=300)
+
+    def _too_long(self, log_start: int) -> str | None:
+        """If yue2.log says, since this job started, that the prompt and the requested duration don't fit YuE2's
+        context, the message with the longest duration that fits; else None. The job status itself gives no reason."""
+        try:
+            with open(self.log_path, "rb") as log:
+                log.seek(log_start)
+                text = log.read().decode("utf-8", "replace")
+        except OSError:
+            return None
+        found = re.findall(r"prefix (\d+) \+ budget \d+ \+ end exceeds context (\d+)", text)
+        if not found:
+            return None
+        prefix, context = map(int, found[-1])
+        seconds = max(0, (context - prefix - 1) // 25)  # 25 frames per second, 1 token for the end
+        return (f"Song too long for YuE2: the prompt uses {prefix} of {context} tokens, so the maximum duration is"
+                f" about {seconds} s; shorten the duration, lyrics or score, or use cot=melody")
 
     def generate(self, request: dict, log) -> tuple[bytes, str, bytes | None]:
         """Run one song through the server and return the first track's audio, its file extension and the JSON

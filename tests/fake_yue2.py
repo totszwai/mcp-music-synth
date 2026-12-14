@@ -31,6 +31,7 @@ class FakeYue2(ThreadingHTTPServer):
         self.jobs: dict[str, bool] = {}  # job id -> fails
         self.transcribes: list[bytes] = []  # bodies of POST /transcribe
         self.hold, self.cancels, self.refuse_cancel = False, [], False  # hold: jobs stay running until cancelled
+        self.log_path, self.fail_log = None, ""  # text appended to log_path when a job fails, like yue2.log
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     @property
@@ -68,6 +69,9 @@ class Handler(BaseHTTPRequestHandler):
                 status = "cancelled" if query.get("id", [""])[0] in srv.cancels else "running"
                 return self.send(200, json.dumps({"status": status}).encode())
             fail = srv.jobs.get(query.get("id", [""])[0], srv.fail)
+            if fail and srv.polls >= 2 and srv.log_path:
+                with open(srv.log_path, "a") as log:
+                    log.write(srv.fail_log)
             status = "running" if srv.polls < 2 else "failed" if fail else "done"
             self.send(200, json.dumps({"status": status}).encode())
         else:
