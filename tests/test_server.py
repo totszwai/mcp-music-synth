@@ -19,14 +19,14 @@ from music_synth.server import build_server, load_config
 from music_synth.yue2 import Yue2
 
 FAKE = Path(__file__).with_name("fake_engine.py")
-ALL_ENGINES = ("applio", "demucs", "ffmpeg")
+ALL_ENGINES = ("applio", "demucs", "separator", "ffmpeg")
 
 
 @pytest.fixture(autouse=True)
 def no_settings_env(monkeypatch):
     monkeypatch.setattr("music_synth.yue2.POLL_S", 0.05)
     for name in [n for n in os.environ if n.startswith("YUE2_")
-                 or n.startswith(("DEMUCS_", "APPLIO_")) or n in ("OUTPUT_DIR", "MUSIC_SYNTH_WORKSPACE")]:
+                 or n.startswith(("DEMUCS_", "SEPARATOR_", "APPLIO_")) or n in ("OUTPUT_DIR", "MUSIC_SYNTH_WORKSPACE")]:
         monkeypatch.delenv(name)
 
 
@@ -129,7 +129,7 @@ def test_engine_failure_marks_job_error(tmp_path):
     mcp = build_server(config)
     clip = call(mcp, "put_file", name="song.wav", content_base64=WAV)["path"]
 
-    stems = wait_done(mcp, call(mcp, "separate_stems", input=clip)["job_id"])
+    stems = wait_done(mcp, call(mcp, "separate_stems", input=clip, splitter="demucs")["job_id"])
     assert stems["state"] == "error" and "Demucs produced no output" in stems["error"]
     mixed = wait_done(mcp, call(mcp, "mix", vocals=clip, instrumental=clip)["job_id"])
     assert mixed["state"] == "error" and "exited with code 3" in mixed["error"]
@@ -170,7 +170,7 @@ def test_missing_engine_is_a_clear_tool_error(tmp_path, monkeypatch):
     fake_demucs(monkeypatch)
     mcp = build_server(make_config(tmp_path, engines=()))
     clip = call(mcp, "put_file", name="song.wav", content_base64=WAV)["path"]
-    assert run_job(mcp, "separate_stems", input=clip)  # Demucs needs no config: it runs through uvx
+    assert run_job(mcp, "separate_stems", input=clip, splitter="demucs")  # Demucs needs no config: it runs through uvx
 
     config = make_config(tmp_path)
     config["engines"]["ffmpeg"]["command"] = ["definitely-not-installed-ffmpeg"]
@@ -370,7 +370,7 @@ def test_separate_stems_by_job_id_and_copies_stems(tmp_path, monkeypatch):
     song = wait_done(mcp, call(mcp, "generate_song", style="pop", lyrics="", duration=10)["job_id"])
     fake_demucs(monkeypatch)
 
-    stems = wait_done(mcp, call(mcp, "separate_stems", input=song["job_id"])["job_id"])
+    stems = wait_done(mcp, call(mcp, "separate_stems", input=song["job_id"], splitter="demucs")["job_id"])
     assert stems["state"] == "done", stems
     assert [Path(o).name for o in stems["outputs"]] == ["vocals.wav", "no_vocals.wav"]
     assert all((config["workspace"] / o).is_file() for o in stems["outputs"])
@@ -381,10 +381,19 @@ def test_separate_stems_by_job_id_and_copies_stems(tmp_path, monkeypatch):
 
 
 def test_demucs_command_default_override_and_timeout(tmp_path, monkeypatch):
-    from music_synth.engines import DEFAULT_DEMUCS_CMD, demucs_command, demucs_timeout
+    from music_synth.engines import stem_command, stem_timeout
 
-    assert demucs_command({}) == DEFAULT_DEMUCS_CMD == [
+    def demucs_command(config):
+        return stem_command(config, "demucs")
+
+    def demucs_timeout(config):
+        return stem_timeout(config, "demucs")
+
+    assert demucs_command({}) == [
         "uvx", "--python", "3.11", "--from", "demucs", "--with", "numpy", "demucs"]
+    assert stem_command({}, "separator") == [
+        "uvx", "--python", "3.11", "--from", "audio-separator[cpu]==0.49.1", "audio-separator"]
+    assert stem_timeout({}, "separator") == 7200
     configured = {"engines": {"demucs": {"command": ["C:/demucs/python.exe", "-m", "demucs"]}}}
     assert demucs_command(configured) == ["C:/demucs/python.exe", "-m", "demucs"]
     monkeypatch.setenv("DEMUCS_CMD", '"C:\\tools\\demucs\\python.exe" -m demucs')
@@ -400,13 +409,13 @@ def test_demucs_failure_and_timeout_are_job_errors(tmp_path, monkeypatch):
     clip = call(mcp, "put_file", name="song.wav", content_base64=WAV)["path"]
 
     monkeypatch.setenv("DEMUCS_CMD", shlex.join([sys.executable, "-c", "import sys; print('boom: no model', file=sys.stderr); sys.exit(2)"]))
-    failed = wait_done(mcp, call(mcp, "separate_stems", input=clip)["job_id"])
+    failed = wait_done(mcp, call(mcp, "separate_stems", input=clip, splitter="demucs")["job_id"])
     assert failed["state"] == "error" and "Demucs exited with code 2" in failed["error"]
     assert "boom: no model" in failed["error"]
 
     monkeypatch.setenv("DEMUCS_CMD", shlex.join([sys.executable, "-c", "import time; time.sleep(30)"]))
     monkeypatch.setenv("DEMUCS_TIMEOUT", "1")
-    slow = wait_done(mcp, call(mcp, "separate_stems", input=clip)["job_id"])
+    slow = wait_done(mcp, call(mcp, "separate_stems", input=clip, splitter="demucs")["job_id"])
     assert slow["state"] == "error" and "Demucs timed out after 1 s" in slow["error"]
 
     assert run_job(mcp, "generate_song", style="pop", lyrics="", duration=10)  # songs are unaffected
@@ -453,7 +462,7 @@ def test_cancel_running_subprocess_kills_the_tree(tmp_path, monkeypatch):
     monkeypatch.setenv("DEMUCS_CMD", shlex.join([sys.executable, str(script)]))
     mcp = build_server(make_config(tmp_path, engines=(), yue2_url=FakeYue2().url))
     clip = call(mcp, "put_file", name="song.wav", content_base64=WAV)["path"]
-    job = call(mcp, "separate_stems", input=clip)["job_id"]
+    job = call(mcp, "separate_stems", input=clip, splitter="demucs")["job_id"]
     wait_state(mcp, job, "running")
     time.sleep(0.5)
     assert call(mcp, "cancel_job", job_id=job)["state"] == "canceled"
@@ -494,15 +503,36 @@ def test_separate_stems_model_and_shifts(tmp_path, monkeypatch):
     clip = call(mcp, "put_file", name="song.wav", content_base64=WAV)["path"]
     fake_demucs(monkeypatch)
 
-    plain = wait_done(mcp, call(mcp, "separate_stems", input=clip)["job_id"])
+    plain = wait_done(mcp, call(mcp, "separate_stems", input=clip, splitter="demucs")["job_id"])
     assert " -n " not in "\n".join(plain["log_tail"]) and "--shifts" not in "\n".join(plain["log_tail"])
-    tuned = wait_done(mcp, call(mcp, "separate_stems", input=clip, model="htdemucs_ft", shifts=2)["job_id"])
+    tuned = wait_done(mcp, call(mcp, "separate_stems", input=clip, splitter="demucs", model="htdemucs_ft",
+                                shifts=2)["job_id"])
     assert tuned["state"] == "done", tuned
     assert "--two-stems=vocals -n htdemucs_ft --shifts 2 -o" in "\n".join(tuned["log_tail"])
-    zero = wait_done(mcp, call(mcp, "separate_stems", input=clip, shifts=0)["job_id"])
+    zero = wait_done(mcp, call(mcp, "separate_stems", input=clip, splitter="demucs", shifts=0)["job_id"])
     assert "--shifts 0" in "\n".join(zero["log_tail"])
 
     for bad in ({"model": "../evil"}, {"model": "a b"}, {"shifts": -1}, {"shifts": 11}):
+        assert "error" in call(mcp, "separate_stems", input=clip, splitter="demucs", **bad), bad
+
+
+def test_separate_stems_roformer_by_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("SEPARATOR_CMD", f'"{sys.executable}" "{FAKE}" separator')
+    config = make_config(tmp_path, engines=())
+    mcp = build_server(config)
+    clip = call(mcp, "put_file", name="song.wav", content_base64=WAV)["path"]
+
+    plain = wait_done(mcp, call(mcp, "separate_stems", input=clip)["job_id"])
+    assert plain["state"] == "done", plain
+    assert [Path(o).name for o in plain["outputs"]] == ["vocals.wav", "no_vocals.wav"]
+    log = "\n".join(plain["log_tail"])
+    assert "-m model_bs_roformer_ep_317_sdr_12.9755.ckpt --mdxc_overlap 2 --model_file_dir" in log
+    assert str(config["workspace"] / "separator-models") in log and "--output_format WAV" in log
+    tuned = wait_done(mcp, call(mcp, "separate_stems", input=clip, model="other.ckpt", overlap=8)["job_id"])
+    assert "-m other.ckpt --mdxc_overlap 8" in "\n".join(tuned["log_tail"])
+
+    for bad in ({"overlap": 1}, {"overlap": 51}, {"shifts": 2}, {"splitter": "spleeter"},
+                {"splitter": "demucs", "overlap": 2}):
         assert "error" in call(mcp, "separate_stems", input=clip, **bad), bad
 
 

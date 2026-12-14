@@ -1,7 +1,7 @@
 [project]
 name = "mcp-music-synth"
 version = "0.2.0"
-description = "MCP server for music synthesis: YuE2 songs, plus RVC voice training/conversion, Demucs stems and ffmpeg mixing."
+description = "MCP server for music synthesis: YuE2 songs, plus RVC voice training/conversion, audio-separator and Demucs stems and ffmpeg mixing."
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"

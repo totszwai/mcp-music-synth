@@ -1,5 +1,5 @@
-"""Engine runners. Applio, Demucs and ffmpeg are subprocesses (the first two in their own venv, since their torch
-versions conflict); songs come from the YuE2 HTTP server."""
+"""Engine runners. Applio, Demucs, audio-separator and ffmpeg are subprocesses (all but ffmpeg in their own venv, since
+their torch versions conflict); songs come from the YuE2 HTTP server."""
 
 import json
 import os
@@ -16,8 +16,12 @@ from mcp.server.mcpserver.exceptions import ToolError
 from .yue2 import Canceled, Yue2
 
 RVC_SAMPLE_RATE = "40000"
-DEFAULT_DEMUCS_CMD = ["uvx", "--python", "3.11", "--from", "demucs", "--with", "numpy", "demucs"]
-DEMUCS_TIMEOUT_S = 1800
+STEM_COMMANDS = {  # splitter -> default command; DEMUCS_CMD / SEPARATOR_CMD or [engines.<name>] command replace it
+    "demucs": ["uvx", "--python", "3.11", "--from", "demucs", "--with", "numpy", "demucs"],
+    "separator": ["uvx", "--python", "3.11", "--from", "audio-separator[cpu]==0.49.1", "audio-separator"],
+}
+STEM_TIMEOUTS_S = {"demucs": 1800, "separator": 7200}  # BS-Roformer at overlap 2 takes ~30 min per song on CPU
+SEPARATOR_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 
 
 class Processes:
@@ -119,21 +123,21 @@ def run_engine(config: dict, name: str, args: list[str], log_path: Path, env: di
         raise RuntimeError(f"{name} exited with code {code}; see log_tail")
 
 
-def demucs_command(config: dict) -> list[str]:
-    """Env DEMUCS_CMD; [engines.demucs] command in config.toml; else Demucs through uvx in its own Python 3.11 env."""
-    override = os.environ.get("DEMUCS_CMD", "").strip()
+def stem_command(config: dict, name: str) -> list[str]:
+    """Env <NAME>_CMD; [engines.<name>] command in config.toml; else the splitter through uvx in its own env."""
+    override = os.environ.get(f"{name.upper()}_CMD", "").strip()
     if override:
         return shlex.split(override.replace("\\", "/"))
-    return list((config.get("engines", {}).get("demucs") or {}).get("command") or DEFAULT_DEMUCS_CMD)
+    return list((config.get("engines", {}).get(name) or {}).get("command") or STEM_COMMANDS[name])
 
 
-def demucs_timeout(config: dict) -> float:
-    value = str(os.environ.get("DEMUCS_TIMEOUT")
-                or (config.get("engines", {}).get("demucs") or {}).get("timeout") or DEMUCS_TIMEOUT_S)
+def stem_timeout(config: dict, name: str) -> float:
+    value = str(os.environ.get(f"{name.upper()}_TIMEOUT")
+                or (config.get("engines", {}).get(name) or {}).get("timeout") or STEM_TIMEOUTS_S[name])
     try:
         return float(value)
     except ValueError:
-        raise ValueError(f"DEMUCS_TIMEOUT must be a number of seconds, not {value!r}") from None
+        raise ValueError(f"{name.upper()}_TIMEOUT must be a number of seconds, not {value!r}") from None
 
 
 def _relative(workspace: Path, paths: list[Path]) -> list[str]:
@@ -214,15 +218,25 @@ def make_runners(config: dict, workspace: Path, yue: Yue2, processes: Processes 
 
     def separate_stems(params: dict, job_dir: Path, log_path: Path) -> list[str]:
         out_dir = job_dir / "out"
-        extra = ["-n", params["model"]] if params.get("model") else []
-        extra += ["--shifts", str(params["shifts"])] if params.get("shifts") is not None else []
-        command = [*demucs_command(config), "--two-stems=vocals", *extra, "-o", str(out_dir), params["input"]]
-        timeout = demucs_timeout(config)
+        name = params.get("splitter", "demucs")  # jobs queued before the splitter option were Demucs jobs
+        label = "Demucs" if name == "demucs" else "audio-separator"
+        if name == "demucs":
+            args = ["-n", params["model"]] if params.get("model") else []
+            args += ["--shifts", str(params["shifts"])] if params.get("shifts") is not None else []
+            args = ["--two-stems=vocals", *args, "-o", str(out_dir), params["input"]]
+        else:
+            args = [params["input"], "-m", params.get("model") or SEPARATOR_MODEL,
+                    "--mdxc_overlap", str(params.get("overlap", 2)),
+                    "--model_file_dir", str(workspace / "separator-models"),  # downloaded on first use, kept
+                    "--output_dir", str(out_dir), "--output_format", "WAV",
+                    "--custom_output_names", json.dumps({"Vocals": "vocals", "Instrumental": "no_vocals"})]
+        command = [*stem_command(config, name), *args]
+        timeout = stem_timeout(config, name)
         with open(log_path, "ab") as log:
             log.write(f"$ {' '.join(command)}\n".encode())
             log.flush()
             proc = subprocess.Popen(
-                command, cwd=(config.get("engines", {}).get("demucs") or {}).get("cwd"),
+                command, cwd=(config.get("engines", {}).get(name) or {}).get("cwd"),
                 env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"},
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # no console pop-ups on Windows
@@ -231,12 +245,13 @@ def make_runners(config: dict, workspace: Path, yue: Yue2, processes: Processes 
             try:
                 code = processes.wait(proc, timeout)
             except subprocess.TimeoutExpired:
-                raise RuntimeError(f"Demucs timed out after {timeout:.0f} s (set DEMUCS_TIMEOUT to change it)") from None
+                raise RuntimeError(f"{label} timed out after {timeout:.0f} s "
+                                   f"(set {name.upper()}_TIMEOUT to change it)") from None
         if code != 0:
             tail = log_path.read_text("utf-8", errors="replace").splitlines()[-20:]
-            raise RuntimeError(f"Demucs exited with code {code}:\n" + "\n".join(tail))
+            raise RuntimeError(f"{label} exited with code {code}:\n" + "\n".join(tail))
         stems = [*out_dir.rglob("vocals.wav"), *out_dir.rglob("no_vocals.wav")]
-        return _relative(workspace, _require_files(stems, "Demucs"))
+        return _relative(workspace, _require_files(stems, label))
 
     def mix(params: dict, job_dir: Path, log_path: Path) -> list[str]:
         output = job_dir / "out" / "mix.wav"

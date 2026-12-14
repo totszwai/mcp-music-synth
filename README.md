@@ -1,6 +1,6 @@
 # mcp-music-synth
 
-A standalone MCP server that lets an agent write songs with [YuE2](https://github.com/ServeurpersoCom/yue2.cpp), and, when those tools are installed, train and swap voices (RVC via Applio), split stems (Demucs) and mix (ffmpeg) on a local GPU. It works with any MCP client.
+A standalone MCP server that lets an agent write songs with [YuE2](https://github.com/ServeurpersoCom/yue2.cpp), and, when those tools are installed, train and swap voices (RVC via Applio), split stems (BS-Roformer via audio-separator, or Demucs) and mix (ffmpeg) on a local GPU. It works with any MCP client.
 
 | Tool                                                          | Does                                          | Engine         |
 | ------------------------------------------------------------- | --------------------------------------------- | -------------- |
@@ -9,7 +9,7 @@ A standalone MCP server that lets an agent write songs with [YuE2](https://githu
 | `audio_to_abc(input, mode?)`                                  | song (workspace path or song job_id) → `score.abc` (`mode` `full` or `melody`) | SheetSage2 in YuE2 |
 | `train_voice(name, clips_dir, epochs?)`                       | clips → `models/<name>/<name>.pth` + `.index` | RVC via Applio |
 | `convert_voice(input, model, pitch_shift?)`                   | vocal track → that voice                      | RVC via Applio |
-| `separate_stems(input, model?, shifts?)`                     | song (workspace path or song job_id) → `vocals.wav` + `no_vocals.wav` | Demucs |
+| `separate_stems(input, splitter?, model?, overlap?, shifts?)` | song (workspace path or song job_id) → `vocals.wav` + `no_vocals.wav` | audio-separator (BS-Roformer) or Demucs |
 | `mix(vocals, instrumental, vocal_gain_db?)`                   | vocal over instrumental                       | ffmpeg         |
 | `put_file(name, content_base64)`                              | upload an input, returns its path             | —              |
 | `job_status(job_id)`                                          | state, outputs, log tail                      | —              |
@@ -82,6 +82,8 @@ Each setting is read in this order: the environment variable, then `config.toml`
 | `YUE2_JOB_TIMEOUT`   | `[yue2] job_timeout` | 1 hour, or 60 s per second of requested audio if longer (150 s song: 2.5 h) |
 | `DEMUCS_CMD`         | `[engines.demucs] command` | `uvx --python 3.11 --from demucs --with numpy demucs` |
 | `DEMUCS_TIMEOUT`     | `[engines.demucs] timeout` | `1800` (30 min) |
+| `SEPARATOR_CMD`      | `[engines.separator] command` | `uvx --python 3.11 --from audio-separator[cpu]==0.49.1 audio-separator` |
+| `SEPARATOR_TIMEOUT`  | `[engines.separator] timeout` | `7200` (2 h) |
 | `APPLIO_DIR`         | `[engines.applio] command` and `cwd` | none |
 | `APPLIO_CMD`         | `[engines.applio] command` | derived from `APPLIO_DIR` |
 
@@ -94,6 +96,8 @@ Each setting is read in this order: the environment variable, then `config.toml`
 - **Applio command** (`APPLIO_CMD`, optional): replaces the Applio command, split like `DEMUCS_CMD`.
 - **Demucs command** (`DEMUCS_CMD`): the base command that `separate_stems` runs; it adds `--two-stems=vocals -o <job out folder> <song>`. The default runs Demucs through `uvx` in its own Python 3.11 environment, so nothing needs to be installed by hand (`--with numpy` because Demucs imports numpy but does not declare it). The first run downloads Demucs, PyTorch and the model (a few GB). `uvx` must be on the server's PATH, or give its full path here.
 - **Demucs time limit** (`DEMUCS_TIMEOUT`, seconds): how long one stem job may run before it fails with `Demucs timed out`.
+- **audio-separator command** (`SEPARATOR_CMD`): the base command for `separate_stems` with `splitter` `roformer` (the default); it adds `<song> -m <model> --mdxc_overlap <overlap> --model_file_dir <workspace>/separator-models --output_dir <job out folder> --output_format WAV --custom_output_names ...`. The default runs [audio-separator](https://github.com/nomadkaraoke/python-audio-separator) 0.49.1 through `uvx` on the CPU; the first run downloads it, PyTorch and the model (about 640 MB, kept in `<workspace>/separator-models`). It needs `ffmpeg` on PATH.
+- **audio-separator time limit** (`SEPARATOR_TIMEOUT`, seconds): BS-Roformer at `overlap` 2 takes about 30 minutes for a 3 to 4 minute song on a desktop CPU.
 - **Output folder** (`OUTPUT_DIR`): each finished job's output files are copied there as `<job id>-<title>.<ext>`, or `<job id>-<file name>.<ext>` without a title (`title` only names this copy). A song's `song.json` replay request and `score.abc` are copied next to it. Network shares such as `\\server\share` work if the account running the server can write to them. The local copy in the workspace always stays; `job_status` lists the copies in `copied_to` (each copy is also logged in the job log). The folder must be an absolute path (a Windows share needs two leading backslashes, `\\server\share`, or forward slashes `//server/share`). If the copy fails, the job is still `done` and `job_status` shows a `warning` and the job log says why.
 
 **Config and workspace location.** `config.toml` is read from, in order: `--config PATH`, `$MUSIC_SYNTH_CONFIG`, then `config.toml` in the user config folder:
@@ -125,6 +129,7 @@ Each has its own environment because Applio and Demucs need different torch vers
 
 - **Applio** (RVC): run `run-install.bat` from a clone of https://github.com/IAHispano/Applio, then `env\python.exe core.py prerequisites`. Set `APPLIO_DIR` to the clone's folder, or point `[engines.applio]` in `config.toml` at `env/python.exe` + `core.py`.
 - **Demucs** (stems): works out of the box through `uvx` (see `DEMUCS_CMD`). To use your own install instead, make a venv, `pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128` then `pip install demucs`, and point `[engines.demucs]` at it.
+- **audio-separator** (stems, the default splitter): works out of the box on the CPU through `uvx` (see `SEPARATOR_CMD`). With an NVIDIA GPU use `audio-separator[gpu]` in `SEPARATOR_CMD`. On a Windows AMD or Intel GPU, audio-separator's DirectML support is experimental: it runs Roformer models on the CPU anyway unless `AUDIO_SEPARATOR_FORCE_DML_MDXC=1` is set, which often fails with `DML allocator out of memory`. To try it, set `SEPARATOR_CMD` to `uvx --python 3.11 --from audio-separator[dml]==0.49.1 audio-separator --use_directml` and `AUDIO_SEPARATOR_FORCE_DML_MDXC=1` in the server's environment.
 - **ffmpeg**: `winget install Gyan.FFmpeg` (Windows) so `ffmpeg` is on PATH; `[engines.ffmpeg] command = ["ffmpeg"]`.
 
 ## Tests

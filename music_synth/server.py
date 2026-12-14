@@ -192,18 +192,29 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
         return {"job_id": jobs.submit("convert_voice", params)}
 
     @mcp.tool()
-    async def separate_stems(ctx: Context, input: str, model: str | None = None, shifts: int | None = None) -> dict:
-        """Start a Demucs job that splits a song into vocals.wav and no_vocals.wav. input is a workspace audio
-        path, or the job_id of a finished song job (its song is used). Demucs runs through uvx in its own Python 3.11
-        environment unless DEMUCS_CMD or [engines.demucs] command says otherwise; the first run downloads it.
-        model picks the Demucs model (-n), e.g. htdemucs_ft, which is slower but cleaner; shifts (--shifts) averages
-        that many randomly shifted splits, which is slower too. Unset means Demucs defaults."""
+    async def separate_stems(ctx: Context, input: str, splitter: str = "roformer", model: str | None = None,
+                             shifts: int | None = None, overlap: int | None = None) -> dict:
+        """Start a job that splits a song into vocals.wav and no_vocals.wav. input is a workspace audio path, or the
+        job_id of a finished song job (its song is used). splitter roformer (default) runs audio-separator with the
+        BS-Roformer model, which is cleaner before convert_voice but slower (about 30 min per song on CPU); demucs
+        runs Demucs. Each runs through uvx in its own Python 3.11 environment unless SEPARATOR_CMD / DEMUCS_CMD or
+        [engines.separator] / [engines.demucs] command says otherwise; the first run downloads it and its model.
+        model: for roformer an audio-separator model file (default model_bs_roformer_ep_317_sdr_12.9755.ckpt, see
+        audio-separator --list_models); for demucs a Demucs model (-n), e.g. htdemucs_ft. overlap (roformer, 2 to 50,
+        default 2) is --mdxc_overlap: higher is slower and a little cleaner. shifts (demucs, --shifts) averages that
+        many randomly shifted splits, which is slower too. Unset means the splitter's defaults."""
         jobs.listen(ctx.session)
-        params = {"input": str(audio_source(input))}
+        if splitter not in ("roformer", "demucs"):
+            raise ToolError("splitter must be roformer or demucs")
+        if (shifts if splitter == "roformer" else overlap) is not None:
+            raise ToolError("shifts is for splitter demucs, overlap for splitter roformer")
+        params = {"input": str(audio_source(input)), "splitter": "separator" if splitter == "roformer" else "demucs"}
         if model is not None:
             params["model"] = safe_name(model)
         if shifts is not None:
             params["shifts"] = in_range("shifts", shifts, 0, 10)
+        if overlap is not None:
+            params["overlap"] = in_range("overlap", overlap, 2, 50)
         return {"job_id": jobs.submit("separate_stems", params)}
 
     @mcp.tool()

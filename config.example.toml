@@ -20,5 +20,9 @@ cwd = "C:/AI/Applio"
 [engines.demucs]
 command = ["C:/AI/demucs/.venv/Scripts/python.exe", "-m", "demucs"]
 
+# [engines.separator]   # audio-separator (BS-Roformer stems); runs through uvx on the CPU when unset
+# command = ["uvx", "--python", "3.11", "--from", "audio-separator[cpu]==0.49.1", "audio-separator"]
+# timeout = 7200
+
 [engines.ffmpeg]
 command = ["ffmpeg"]
