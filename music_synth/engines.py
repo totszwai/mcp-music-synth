@@ -202,6 +202,9 @@ def make_runners(config: dict, workspace: Path, yue: Yue2, processes: Processes 
             "--pth-path", str(model_dir / f"{params['model']}.pth"),
             "--index-path", str(model_dir / f"{params['model']}.index"),
             "--pitch", str(params["pitch_shift"]),
+            # Applio's CLI options use hyphens; only sent when given, so Applio's defaults apply otherwise
+            *(arg for key in ("f0_method", "index_rate", "protect") if key in params
+              for arg in ("--" + key.replace("_", "-"), str(params[key]))),
         ], log_path, processes=processes)
         return _relative(workspace, _require_files([output], "RVC conversion"))
 
