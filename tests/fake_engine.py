@@ -1,5 +1,6 @@
-"""Stand-in for Applio, Demucs and ffmpeg: writes a short silent wav where the real engine would."""
+"""Stand-in for Applio, Demucs, audio-separator and ffmpeg: writes a short silent wav where the real engine would."""
 
+import json
 import os
 import sys
 import wave
@@ -29,5 +30,9 @@ elif engine == "demucs":
     stem_dir = Path(args[args.index("-o") + 1]) / "htdemucs" / Path(args[-1]).stem
     write_wav(stem_dir / "vocals.wav")
     write_wav(stem_dir / "no_vocals.wav")
+elif engine == "separator":  # audio-separator with --custom_output_names, as the server calls it
+    names = json.loads(args[args.index("--custom_output_names") + 1])
+    for name in names.values():
+        write_wav(Path(args[args.index("--output_dir") + 1]) / f"{name}.wav")
 elif engine == "ffmpeg":
     write_wav(Path(args[-1]))
