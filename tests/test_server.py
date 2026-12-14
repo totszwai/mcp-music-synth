@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import shlex
+import shutil
 import stat
 import sys
 import time
@@ -600,3 +601,33 @@ def test_convert_voice_f0_method_index_rate_and_protect(tmp_path):
 
     for bad in ({"f0_method": "crepe-tiny"}, {"index_rate": 1.5}, {"index_rate": -0.1}, {"protect": 0.6}):
         assert "error" in call(mcp, "convert_voice", input=clip, model="singer", **bad), bad
+
+
+def test_applio_runs_from_its_own_folder(tmp_path, monkeypatch):
+    from music_synth.engines import applio_engine
+
+    applio = tmp_path / "Applio"
+    applio.mkdir()
+    shutil.copy(FAKE, applio / "core.py")  # the fake engine, named core.py like Applio's
+    command = [sys.executable, str(applio / "core.py"), "applio"]
+    config = make_config(tmp_path)
+    config["engines"]["applio"]["command"] = command  # config.toml without cwd
+    assert applio_engine(config)["cwd"] == str(applio)
+    monkeypatch.setenv("APPLIO_CMD", shlex.join(command))  # APPLIO_CMD without APPLIO_DIR
+    assert applio_engine({})["cwd"] == str(applio)
+    monkeypatch.setenv("APPLIO_CMD", shlex.join([sys.executable, str(FAKE), "applio"]))  # no core.py path: cwd stays as before
+    assert "cwd" not in applio_engine({})
+    monkeypatch.delenv("APPLIO_CMD")
+
+    mcp = build_server(config)
+    clip = call(mcp, "put_file", name="singer-clips/01.wav", content_base64=WAV)["path"]
+    trained = wait_done(mcp, call(mcp, "train_voice", name="singer", clips_dir="inputs/singer-clips", epochs=10)["job_id"])
+    converted = wait_done(mcp, call(mcp, "convert_voice", input=clip, model="singer", f0_method="fcpe")["job_id"])
+    for status in (trained, converted):
+        assert status["state"] == "done", status
+        runs = [line for line in status["log_tail"] if line.startswith("fake applio")]
+        assert runs and all(line.endswith(f" cwd {applio}") for line in runs), status["log_tail"]
+    logged = next(line for line in converted["log_tail"] if line.startswith("$ applio infer"))
+    paths = [logged.split()[i + 1] for i, arg in enumerate(logged.split())
+             if arg in ("--input-path", "--output-path", "--pth-path", "--index-path")]
+    assert len(paths) == 4 and all(Path(p).is_absolute() for p in paths), logged
