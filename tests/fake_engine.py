@@ -16,7 +16,7 @@ def write_wav(path: Path) -> None:
 
 
 engine, args = sys.argv[1], sys.argv[2:]
-print(f"fake {engine} {args}")
+print(f"fake {engine} {args} cwd {os.getcwd()}")
 if engine == "applio" and args[0] == "train":
     name = args[args.index("--model-name") + 1]
     model_dir = Path(os.environ["APPLIO_LOGS_DIR"]) / name

@@ -83,6 +83,10 @@ def applio_engine(config: dict) -> dict:
     override = os.environ.get("APPLIO_CMD", "").strip()
     if override:
         engine["command"] = shlex.split(override.replace("\\", "/"))
+    if not engine.get("cwd"):  # Applio loads rvc/models/... relative to its cwd: run it from the folder holding core.py
+        core = next((Path(arg) for arg in engine.get("command", []) if arg.replace("\\", "/").endswith("/core.py")), None)
+        if core is not None:
+            engine["cwd"] = str(core.resolve().parent)
     return engine
 
 
