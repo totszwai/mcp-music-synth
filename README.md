@@ -121,7 +121,7 @@ Build [yue2.cpp](https://github.com/ServeurpersoCom/yue2.cpp) and download its m
 
 > **Warning:** YuE2's `server.cmd` binds `yue-server` to `0.0.0.0` with no authentication, so anyone who can reach that port can use it. Prefer starting it yourself with `--host 127.0.0.1`, or use this server's autostart, which binds to `127.0.0.1`.
 
-The first song is slow while the models load; the YuE2 server's output goes to `<workspace>/yue2.log`.
+The first song is slow while the models load; the YuE2 server's output goes to `<workspace>/yue2.log`. If a song's prompt (lyrics, tags and score) plus its duration does not fit YuE2's context, the job fails with `Song too long for YuE2` and the longest duration that fits; this is read from `yue2.log`, so it only works when music-synth started the YuE2 server (autostart).
 
 ## Optional engines (RVC, Demucs, ffmpeg)
 

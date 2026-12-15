@@ -192,6 +192,26 @@ def test_song_failures_are_job_errors(tmp_path):
     assert "duration must be" in call(mcp, "generate_song", style="pop", lyrics="", duration=5)["error"]
 
 
+def test_too_long_song_reports_the_maximum_duration(tmp_path):
+    yue2 = FakeYue2(fail=True)
+    yue2.log_path = tmp_path / "ws" / "yue2.log"
+    yue2.log_path.parent.mkdir()
+    stale = "[AR] FATAL: prefix 100 + budget 9000 + end exceeds context 8192\n"
+    yue2.log_path.write_text(stale)  # an earlier job's failure must not be blamed on this one
+    mcp = build_server(make_config(tmp_path, yue2_url=yue2.url))
+
+    yue2.fail_log = ("[AR] Frame budget clamped to 6000 by the requested duration (240.0 s)\n"
+                     "[AR] FATAL: prefix 2538 + budget 6000 + end exceeds context 8192\n")
+    status = wait_done(mcp, call(mcp, "generate_song", style="pop", lyrics="", duration=240)["job_id"])
+    assert status["state"] == "error"
+    assert status["error"] == ("Song too long for YuE2: the prompt uses 2538 of 8192 tokens, so the maximum duration"
+                               " is about 226 s; shorten the duration, lyrics or score, or use cot=melody")
+
+    yue2.fail_log = "[AR] FATAL: out of memory\n"
+    status = wait_done(mcp, call(mcp, "generate_song", style="pop", lyrics="", duration=240)["job_id"])
+    assert status["error"] == "YuE2 job failed; see yue2.log"
+
+
 def test_settings_come_from_env(tmp_path, monkeypatch):
     yue2 = FakeYue2()
     monkeypatch.setenv("YUE2_URL", yue2.url)
