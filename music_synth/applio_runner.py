@@ -126,14 +126,28 @@ def clean_f0_curve(f0, f0_floor: float = 0.0, f0_ceiling: float = 0.0, max_frame
     return f0, islands, frames
 
 
-def apply_f0_fixes(f0, fixes, ceiling: float = 0.0):
+def applio_pad_s() -> float:
+    """Seconds of reflect padding Applio puts before the audio before RMVPE sees it (Pipeline.t_pad, usually 1 s),
+    read from the pipeline instance that called RMVPE.get_f0; 1.0 if it cannot be found."""
+    frame = sys._getframe(1)
+    while frame is not None:
+        pipeline = frame.f_locals.get("self")
+        if hasattr(pipeline, "t_pad") and hasattr(pipeline, "sample_rate"):
+            return pipeline.t_pad / pipeline.sample_rate
+        frame = frame.f_back
+    return 1.0
+
+
+def apply_f0_fixes(f0, fixes, ceiling: float = 0.0, offset_s: float = 0.0):
     """Multiply voiced frames in [start_s, end_s) by factor, for each [start_s, end_s, factor]; returns fixes that
-    changed a frame. Runs last, so neither the cleanup nor the octave clamp undoes a manual fix. A fixed frame above
+    changed a frame. Times are on the input file's timeline; offset_s is the padding before it in the F0 curve.
+    Runs last, so neither the cleanup nor the octave clamp undoes a manual fix. A fixed frame above
     the ceiling (if set) becomes unvoiced, like any other frame above it."""
     f0 = np.array(f0, dtype=np.float64)
     applied = 0
     for start_s, end_s, factor in fixes:
-        part = f0[math.floor(start_s * FPS):math.ceil(end_s * FPS)]
+        start = max(0, math.floor((start_s + offset_s) * FPS))
+        part = f0[start:max(start, math.ceil((end_s + offset_s) * FPS))]
         voiced = part > 0
         applied += bool(voiced.any())
         part[voiced] *= factor
@@ -154,10 +168,12 @@ def patch_rmvpe(rmvpe_cls, thred: float, clean: bool, f0_floor: float, f0_ceilin
         elif f0_ceiling > 0:
             f0 = np.array(f0, dtype=np.float64)
             f0[f0 > f0_ceiling] = 0.0
+        offset = applio_pad_s() if fixes else 0.0
         if fixes:
-            f0, applied = apply_f0_fixes(f0, fixes, f0_ceiling)
+            f0, applied = apply_f0_fixes(f0, fixes, f0_ceiling, offset)
         print(f"[f0] cleanup {'on' if clean else 'off'}, clamped {islands} island(s) ({frames} frames), "
-              f"manual fixes applied: {applied}/{len(fixes)}", flush=True)
+              f"manual fixes applied: {applied}/{len(fixes)}" + (f" (offset {offset:.2f} s)" if fixes else ""),
+              flush=True)
         return f0
 
     rmvpe_cls.get_f0 = get_f0

@@ -31,7 +31,7 @@ frames per second) are multiplied by `factor` (0.25 to 4). The order is cleanup 
 `f0_octave_fixes`, so the clamp cannot undo a manual fix; a fixed frame above `f0_ceiling` becomes unvoiced.
 `f0_ceiling` and `f0_octave_fixes` also apply when the cleanup is off. All of these only affect RMVPE. Each pitch
 extraction through the runner logs one line to the job log, e.g.
-`[f0] cleanup on, clamped 1 island(s) (25 frames), manual fixes applied: 0/0`.
+`[f0] cleanup on, clamped 1 island(s) (25 frames), manual fixes applied: 0/0`. When fixes are given, the line ends with the padding offset Applio adds before the input, e.g. `(offset 1.00 s)`; fix times are on the input file's timeline.
 At their defaults Applio runs exactly as before; otherwise music-synth runs a small runner
 (`music_synth/applio_runner.py`) with Applio's Python that wraps Applio's `RMVPE.get_f0` and then runs `core.py infer`.
 
