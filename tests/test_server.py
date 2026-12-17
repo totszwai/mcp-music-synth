@@ -904,9 +904,21 @@ def test_runner_f0_hook_log_and_order():
     import contextlib
     import io
 
-    def run(**kwargs):
+    class FakePipeline:  # calls RMVPE.get_f0 on audio padded by t_pad samples, like Applio's pipeline
+        t_pad, sample_rate = 16000, 16000
+
+        def __init__(self, rmvpe):
+            self.rmvpe = rmvpe
+
+        def get_f0(self):
+            return self.rmvpe.get_f0(None)
+
+    def run(pipeline=True, **kwargs):
         cls = type("R", (FakeRMVPE,), {})
         patch_rmvpe(cls, 0.03, **kwargs)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            f0 = FakePipeline(cls()).get_f0() if pipeline else cls().get_f0(None)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             f0 = cls().get_f0(None)
@@ -917,10 +929,31 @@ def test_runner_f0_hook_log_and_order():
     assert all(abs(v - 227) < 6 for v in f0[35:60])
 
     # manual fix last: it puts the island back up, the clamp does not undo it
+    # the curve is shorter than the 1 s pad, so this fix lands past its end and changes nothing
     f0, log = run(clean=True, f0_floor=0.0, fixes=[[0.35, 0.60, 2.0]])
-    assert "manual fixes applied: 1/1" in log and all(abs(v - 454) < 12 for v in f0[35:60])
+    assert "manual fixes applied: 0/1 (offset 1.00 s)" in log and all(abs(v - 227) < 6 for v in f0[35:60])
 
     # cleanup off: no clamp, but ceiling and fixes still apply
     f0, log = run(clean=False, f0_floor=0.0, f0_ceiling=400.0, fixes=[[0.0, 0.2, 0.5]])
-    assert log == "[f0] cleanup off, clamped 0 island(s) (0 frames), manual fixes applied: 1/1\n"
-    assert all(v == 0 for v in f0[35:60]) and all(abs(v - 113.5) < 1 for v in f0[5:20])
+    assert log == "[f0] cleanup off, clamped 0 island(s) (0 frames), manual fixes applied: 0/1 (offset 1.00 s)\n"
+
+    # no pipeline on the stack: falls back to a 1 s pad
+    f0, log = run(pipeline=False, clean=False, f0_floor=0.0, fixes=[[0.0, 0.2, 0.5]])
+    assert "(offset 1.00 s)" in log
+
+
+def test_f0_octave_fixes_pad_offset():
+    np = pytest.importorskip("numpy")
+    from music_synth.applio_runner import apply_f0_fixes
+
+    # 1 s pad = 100 frames: input time T is frame T*100 + 100
+    curve = [200.0] * 400
+    out, applied = apply_f0_fixes(curve, [[0.50, 0.70, 0.5]], offset_s=1.0)
+    assert applied == 1
+    assert all(v == 200 for v in out[:150]) and all(v == 100 for v in out[150:170])
+    assert all(v == 200 for v in out[170:])
+    assert all(v == 200 for v in out[50:70])  # the un-offset position is untouched
+
+    # past the end of the curve: clamped, nothing breaks
+    out, applied = apply_f0_fixes(curve, [[2.95, 3.50, 2.0], [5.0, 6.0, 2.0]], offset_s=1.0)
+    assert applied == 1 and all(v == 400 for v in out[395:]) and all(v == 200 for v in out[:395])
