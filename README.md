@@ -8,7 +8,7 @@ A standalone MCP server that lets an agent write songs with [YuE2](https://githu
 | `generate_songs(songs)`                                       | queue several songs at once, returns job_ids  | YuE2           |
 | `audio_to_abc(input, mode?)`                                  | song (workspace path or song job_id) → `score.abc` (`mode` `full` or `melody`) | SheetSage2 in YuE2 |
 | `train_voice(name, clips_dir, epochs?)`                       | clips → `models/<name>/<name>.pth` + `.index` | RVC via Applio |
-| `convert_voice(input, model, pitch_shift?, f0_method?, index_rate?, protect?, rmvpe_thred?, f0_floor?, clean_f0?)` | vocal track → that voice | RVC via Applio |
+| `convert_voice(input, model, pitch_shift?, f0_method?, index_rate?, protect?, rmvpe_thred?, f0_floor?, clean_f0?, octave_clamp_max_frames?, octave_clamp_context_frames?, octave_clamp_single_sided?, f0_ceiling?, f0_octave_fixes?)` | vocal track → that voice | RVC via Applio |
 | `separate_stems(input, splitter?, model?, overlap?, shifts?)` | song (workspace path or song job_id) → `vocals.wav` + `no_vocals.wav` | audio-separator (BS-Roformer) or Demucs |
 | `mix(vocals, instrumental, vocal_gain_db?)`                   | vocal over instrumental                       | ffmpeg         |
 | `put_file(name, content_base64)`                              | upload an input, returns its path             | —              |
@@ -20,7 +20,18 @@ A standalone MCP server that lets an agent write songs with [YuE2](https://githu
 (default 0.03) is RMVPE's voicing threshold, `f0_floor` (Hz, default 0) and `clean_f0` (default false) clean RMVPE's
 pitch curve before synthesis: values that are not finite or below `f0_floor` become unvoiced, voiced blips of 3 frames
 or less are dropped, up to 5 frames at the end of a phrase that plunge or jump by about 7 semitones are trimmed, and
-single-frame jumps are median-filtered. `f0_floor` above 0 also turns the cleanup on. These three only affect RMVPE.
+single-frame jumps are median-filtered, and short octave flips (up to `octave_clamp_max_frames`, default 80 frames;
+0 turns this clamp off) are snapped back to the octave of the voiced context around them. The clamp looks
+`octave_clamp_context_frames` (default 60) frames to each side. With `octave_clamp_single_sided` (default true), a flip
+with voiced context on only one side, such as next to a breath or silence, is snapped too, but only when that side is
+backed by more voiced frames at its own octave further on; otherwise it is left for `f0_octave_fixes`.
+`f0_floor` above 0 also turns the cleanup on. `f0_ceiling` (Hz, default 0 = off) makes values above it unvoiced.
+`f0_octave_fixes` is a list of `[start_s, end_s, factor]`: voiced frames from `start_s` up to `end_s` (seconds, 100
+frames per second) are multiplied by `factor` (0.25 to 4). The order is cleanup (including the octave clamp), then
+`f0_octave_fixes`, so the clamp cannot undo a manual fix; a fixed frame above `f0_ceiling` becomes unvoiced.
+`f0_ceiling` and `f0_octave_fixes` also apply when the cleanup is off. All of these only affect RMVPE. Each pitch
+extraction through the runner logs one line to the job log, e.g.
+`[f0] cleanup on, clamped 1 island(s) (25 frames), manual fixes applied: 0/0`.
 At their defaults Applio runs exactly as before; otherwise music-synth runs a small runner
 (`music_synth/applio_runner.py`) with Applio's Python that wraps Applio's `RMVPE.get_f0` and then runs `core.py infer`.
 

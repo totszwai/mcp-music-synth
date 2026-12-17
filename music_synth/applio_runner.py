@@ -1,10 +1,13 @@
 """Runs Applio's `core.py infer` with RMVPE's pitch curve adjusted, for convert_voice's rmvpe_thred / f0_floor /
-clean_f0 options. Started as `<applio python> applio_runner.py <core.py> infer ...` from the Applio folder.
+clean_f0 / f0_ceiling / f0_octave_fixes options. Started as `<applio python> applio_runner.py <core.py> infer ...` from
+the Applio folder.
 
 Applio's CLI has no option for RMVPE's threshold, and convert_voice leaves Applio untouched, so this wraps
 RMVPE.get_f0 (rvc/lib/predictors/f0.py), which the inference pipeline calls as get_f0(x, filter_radius=0.03) and which
 passes filter_radius on as infer_from_audio(audio, thred=...). Settings come in the MUSIC_SYNTH_* env vars."""
 
+import json
+import math
 import os
 import runpy
 import sys
@@ -12,36 +15,97 @@ from pathlib import Path
 
 import numpy as np
 
+FPS = 100  # RMVPE frames: 16 kHz audio, hop 160
 
-def clamp_octave_islands(f0):
-    """Snap short (+/-1 octave) RMVPE flips back to the octave of the voiced context around them (in place)."""
+
+def clamp_octave_islands(f0, max_frames: int = 80, context_frames: int = 60, single_sided: bool = True):
+    """Snap short (+/-1 octave) RMVPE flips back to the octave of the voiced context around them (in place).
+    Returns (islands clamped, frames clamped). max_frames 0 disables the clamp. With single_sided, an island whose
+    context window holds voiced frames on only one side is judged against that side alone, if that side is backed by
+    more voiced frames beyond it."""
+    islands = frames = 0
+    if max_frames <= 0:
+        return islands, frames
     n = len(f0)
-    # segment boundaries: octave jumps between voiced frames, and the edges of voiced runs
-    cuts = [i for i in range(1, n) if (f0[i] > 0) != (f0[i - 1] > 0)
-            or (f0[i] > 0 and abs(np.log2(f0[i] / f0[i - 1])) > 0.8)]
-    for a, b in zip([0, *cuts], [*cuts, n]):
-        island = f0[a:b]
-        if b - a > 50 or not island[0] > 0:
-            continue  # unvoiced, or longer than ~500 ms
-        before = f0[max(0, a - 20):a]
-        after = f0[b:b + 20]
-        before, after = before[before > 0][-10:], after[after > 0][:10]
-        if len(before) < 5 or len(after) < 5:
+    keep = max(1, context_frames // 2)  # nearest voiced frames used per side (10 of 20 before)
+    need = min(5, keep)
+    # segments: runs of voiced frames, split where the pitch jumps by more than ~0.8 octave
+    cuts = [0, *(i for i in range(1, n) if (f0[i] > 0) != (f0[i - 1] > 0)
+                 or (f0[i] > 0 and abs(np.log2(f0[i] / f0[i - 1])) > 0.8)), n]
+    segments = []  # [start, end, factor, decided from one side only]
+    for a, b in zip(cuts, cuts[1:]):
+        if segments and f0[a] > 0 and f0[segments[-1][0]] > 0 and segments[-1][1] == a \
+                and abs(np.log2(np.median(f0[a:b]) / np.median(f0[segments[-1][0]:a]))) <= 0.4:
+            segments[-1][1] = b  # same pitch: a wobble across the 0.8 cut is not a new segment
+        else:
+            segments.append([a, b, 1, False])
+
+    def context(lo, hi, last):
+        """Nearest voiced frames in [lo, hi) (the last ones, or the first ones), and their segment index."""
+        idx = [i for i in range(max(lo, 0), min(hi, n)) if f0[i] > 0]
+        idx = idx[-keep:] if last else idx[:keep]
+        k = next((k for k, (a, b, *_) in enumerate(segments) if idx and a <= (idx[-1] if last else idx[0]) < b), None)
+        return f0[idx], k
+
+    for k, (a, b, _, _) in enumerate(segments):
+        if b - a > max_frames or not f0[a] > 0:
+            continue  # unvoiced, or too long
+        before, kb = context(a - context_frames, a, True)
+        after, ka = context(b, b + context_frames, False)
+        sides = [(side, j) for side, j in ((before, kb), (after, ka)) if len(side) >= need]
+        if len(sides) == 2:
+            if not 1 / 1.3 <= np.median(before) / np.median(after) <= 1.3:
+                continue  # a sustained leap: the context stays at the new octave
+        elif single_sided and sides:
+            # one side only: trust that side only if it is backed by more voiced frames beyond it, at its own
+            # octave. Otherwise (e.g. a short correct note between silence and a longer flip) it is a guess.
+            side, j = sides[0]
+            ra, rb = segments[j][:2]
+            segments[k][3] = True
+            side = f0[ra:rb]  # that segment alone: the window may also reach voiced frames of another octave
+            sides = [(side, j)]
+            # ...and only if, looking on past that side (across gaps), the pitch does not move to another octave:
+            # otherwise that side may be the flipped part, e.g. a flip split by a gap
+            step = -1 if rb <= a else 1
+            m, backed = j + step, False
+            while 0 <= m < len(segments) and (segments[m][1] > ra - context_frames if step < 0
+                                              else segments[m][0] < rb + context_frames):
+                if f0[segments[m][0]] > 0:
+                    backed = True
+                    if abs(np.log2(np.median(f0[segments[m][0]:segments[m][1]]) / np.median(side))) > 0.4:
+                        backed = False
+                        break
+                m += step
+            if not backed:
+                continue
+        else:
             continue  # needs voiced context on both sides
-        before_med, after_med = np.median(before), np.median(after)
-        if not 1 / 1.3 <= before_med / after_med <= 1.3:
-            continue  # a sustained leap: the context stays at the new octave
-        ratio = np.median(island) / np.median(np.concatenate([before, after]))
+        ratio = np.median(f0[a:b]) / np.median(np.concatenate([side for side, _ in sides]))
         if 1.75 <= ratio <= 2.25:
-            f0[a:b] /= 2
+            segments[k][2] = 0.5
         elif 0.44 <= ratio <= 0.57:
-            f0[a:b] *= 2
+            segments[k][2] = 2
+        else:
+            continue
+        islands, frames = islands + 1, frames + b - a
+    # a one-sided decision that conflicts with its neighbour's (each would move toward the other) is a guess: drop it
+    for k, (a, b, factor, one_sided) in enumerate(segments):
+        for j in (k - 1, k + 1):
+            if one_sided and factor != 1 and 0 <= j < len(segments) and segments[j][2] == 1 / factor:
+                segments[k][2] = 1
+                islands, frames = islands - 1, frames - (b - a)
+    for a, b, factor, _ in segments:
+        f0[a:b] *= factor
+    return islands, frames
 
 
-def clean_f0_curve(f0, f0_floor: float = 0.0):
-    """Clean an RMVPE F0 curve (Hz per frame, 0 = unvoiced); returns a new array."""
+def clean_f0_curve(f0, f0_floor: float = 0.0, f0_ceiling: float = 0.0, max_frames: int = 80,
+                   context_frames: int = 60, single_sided: bool = True):
+    """Clean an RMVPE F0 curve (Hz per frame, 0 = unvoiced); returns (new array, islands clamped, frames clamped)."""
     f0 = np.array(f0, dtype=np.float64)
     f0[~np.isfinite(f0) | (f0 < f0_floor)] = 0.0
+    if f0_ceiling > 0:
+        f0[f0 > f0_ceiling] = 0.0
     voiced = np.concatenate(([False], f0 > 0, [False])).astype(np.int8)
     edges = np.diff(voiced)
     for start, end in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
@@ -55,19 +119,46 @@ def clean_f0_curve(f0, f0_floor: float = 0.0):
         while k > end - 5 and k > start and (f0[k - 1] < anchor * 0.67 or f0[k - 1] > anchor * 1.6):
             k -= 1  # phrase-end plunge or jump
         f0[k:end] = 0.0
-    clamp_octave_islands(f0)
+    islands, frames = clamp_octave_islands(f0, max_frames, context_frames, single_sided)
     src = f0.copy()  # median from one snapshot, so fixes don't cascade
     inner = (src[:-2] > 0) & (src[1:-1] > 0) & (src[2:] > 0)
     f0[1:-1][inner] = np.median([src[:-2], src[1:-1], src[2:]], axis=0)[inner]
-    return f0
+    return f0, islands, frames
 
 
-def patch_rmvpe(rmvpe_cls, thred: float, clean: bool, f0_floor: float) -> None:
+def apply_f0_fixes(f0, fixes, ceiling: float = 0.0):
+    """Multiply voiced frames in [start_s, end_s) by factor, for each [start_s, end_s, factor]; returns fixes that
+    changed a frame. Runs last, so neither the cleanup nor the octave clamp undoes a manual fix. A fixed frame above
+    the ceiling (if set) becomes unvoiced, like any other frame above it."""
+    f0 = np.array(f0, dtype=np.float64)
+    applied = 0
+    for start_s, end_s, factor in fixes:
+        part = f0[math.floor(start_s * FPS):math.ceil(end_s * FPS)]
+        voiced = part > 0
+        applied += bool(voiced.any())
+        part[voiced] *= factor
+    if ceiling > 0:
+        f0[f0 > ceiling] = 0.0
+    return f0, applied
+
+
+def patch_rmvpe(rmvpe_cls, thred: float, clean: bool, f0_floor: float, f0_ceiling: float = 0.0, fixes=(),
+                max_frames: int = 80, context_frames: int = 60, single_sided: bool = True) -> None:
     original = rmvpe_cls.get_f0
 
     def get_f0(self, x, filter_radius=0.03):
         f0 = original(self, x, filter_radius=thred)
-        return clean_f0_curve(f0, f0_floor) if clean else f0
+        islands = frames = applied = 0
+        if clean:  # clean_f0 or f0_floor > 0
+            f0, islands, frames = clean_f0_curve(f0, f0_floor, f0_ceiling, max_frames, context_frames, single_sided)
+        elif f0_ceiling > 0:
+            f0 = np.array(f0, dtype=np.float64)
+            f0[f0 > f0_ceiling] = 0.0
+        if fixes:
+            f0, applied = apply_f0_fixes(f0, fixes, f0_ceiling)
+        print(f"[f0] cleanup {'on' if clean else 'off'}, clamped {islands} island(s) ({frames} frames), "
+              f"manual fixes applied: {applied}/{len(fixes)}", flush=True)
+        return f0
 
     rmvpe_cls.get_f0 = get_f0
 
@@ -80,11 +171,16 @@ def main() -> None:
     for folder in (os.getcwd(), str(core.parent)):  # as core.py puts itself on sys.path
         if folder not in sys.path:
             sys.path.append(folder)
-    thred = float(os.environ.get("MUSIC_SYNTH_RMVPE_THRED", 0.03))
-    f0_floor = float(os.environ.get("MUSIC_SYNTH_F0_FLOOR", 0.0))
+    env = os.environ.get
+    thred = float(env("MUSIC_SYNTH_RMVPE_THRED", 0.03))
+    f0_floor = float(env("MUSIC_SYNTH_F0_FLOOR", 0.0))
     if (Path.cwd() / "rvc").is_dir() or (core.parent / "rvc").is_dir():
         from rvc.lib.predictors.f0 import RMVPE  # Applio's own module, in Applio's environment
-        patch_rmvpe(RMVPE, thred, os.environ.get("MUSIC_SYNTH_CLEAN_F0") == "1" or f0_floor > 0, f0_floor)
+        patch_rmvpe(RMVPE, thred, env("MUSIC_SYNTH_CLEAN_F0") == "1" or f0_floor > 0, f0_floor,
+                    float(env("MUSIC_SYNTH_F0_CEILING", 0.0)), json.loads(env("MUSIC_SYNTH_F0_OCTAVE_FIXES", "[]")),
+                    int(env("MUSIC_SYNTH_OCTAVE_CLAMP_MAX_FRAMES", 80)),
+                    int(env("MUSIC_SYNTH_OCTAVE_CLAMP_CONTEXT_FRAMES", 60)),
+                    env("MUSIC_SYNTH_OCTAVE_CLAMP_SINGLE_SIDED", "1") == "1")
     sys.argv = [str(core), *sys.argv[2:]]
     runpy.run_path(str(core), run_name="__main__")
 

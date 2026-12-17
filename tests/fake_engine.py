@@ -19,7 +19,7 @@ def write_wav(path: Path) -> None:
 engine, args = sys.argv[1], sys.argv[2:]
 if engine == "infer":  # started by music_synth/applio_runner.py (convert_voice F0 options) as <core.py> infer ...
     engine, args = "applio", sys.argv[1:]
-    settings = {k: v for k, v in os.environ.items() if k.startswith(("MUSIC_SYNTH_RMVPE", "MUSIC_SYNTH_F0", "MUSIC_SYNTH_CLEAN"))}
+    settings = {k: v for k, v in os.environ.items() if k.startswith("MUSIC_SYNTH_")}
     print(f"runner core {Path(sys.argv[0]).name} {settings}")
 print(f"fake {engine} {args} cwd {os.getcwd()}")
 if engine == "applio" and args[0] == "train":
