@@ -13,6 +13,31 @@ from pathlib import Path
 import numpy as np
 
 
+def clamp_octave_islands(f0):
+    """Snap short (+/-1 octave) RMVPE flips back to the octave of the voiced context around them (in place)."""
+    n = len(f0)
+    # segment boundaries: octave jumps between voiced frames, and the edges of voiced runs
+    cuts = [i for i in range(1, n) if (f0[i] > 0) != (f0[i - 1] > 0)
+            or (f0[i] > 0 and abs(np.log2(f0[i] / f0[i - 1])) > 0.8)]
+    for a, b in zip([0, *cuts], [*cuts, n]):
+        island = f0[a:b]
+        if b - a > 50 or not island[0] > 0:
+            continue  # unvoiced, or longer than ~500 ms
+        before = f0[max(0, a - 20):a]
+        after = f0[b:b + 20]
+        before, after = before[before > 0][-10:], after[after > 0][:10]
+        if len(before) < 5 or len(after) < 5:
+            continue  # needs voiced context on both sides
+        before_med, after_med = np.median(before), np.median(after)
+        if not 1 / 1.3 <= before_med / after_med <= 1.3:
+            continue  # a sustained leap: the context stays at the new octave
+        ratio = np.median(island) / np.median(np.concatenate([before, after]))
+        if 1.75 <= ratio <= 2.25:
+            f0[a:b] /= 2
+        elif 0.44 <= ratio <= 0.57:
+            f0[a:b] *= 2
+
+
 def clean_f0_curve(f0, f0_floor: float = 0.0):
     """Clean an RMVPE F0 curve (Hz per frame, 0 = unvoiced); returns a new array."""
     f0 = np.array(f0, dtype=np.float64)
@@ -30,6 +55,7 @@ def clean_f0_curve(f0, f0_floor: float = 0.0):
         while k > end - 5 and k > start and (f0[k - 1] < anchor * 0.67 or f0[k - 1] > anchor * 1.6):
             k -= 1  # phrase-end plunge or jump
         f0[k:end] = 0.0
+    clamp_octave_islands(f0)
     src = f0.copy()  # median from one snapshot, so fixes don't cascade
     inner = (src[:-2] > 0) & (src[1:-1] > 0) & (src[2:] > 0)
     f0[1:-1][inner] = np.median([src[:-2], src[1:-1], src[2:]], axis=0)[inner]
