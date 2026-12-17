@@ -749,3 +749,34 @@ def test_convert_voice_f0_options(tmp_path):
 
     for bad in ({"rmvpe_thred": 1.5}, {"rmvpe_thred": -0.1}, {"f0_floor": -1}):
         assert "error" in call(mcp, "convert_voice", input=clip, model="singer", **bad), bad
+
+
+def steady(hz, n):
+    return [hz + (i % 3) - 1 for i in range(n)]  # slight wobble around hz
+
+
+def test_clamp_octave_islands():
+    pytest.importorskip("numpy")
+    from music_synth.applio_runner import clean_f0_curve
+
+    for frames in (13, 25, 42):
+        up = [0] * 5 + steady(227, 30) + steady(460, frames) + steady(227, 30) + [0] * 5
+        out = clean_f0_curve(up)
+        island = out[35:35 + frames]
+        assert all(abs(v - 230) < 6 for v in island), (frames, list(island))
+        assert all(226 <= v <= 228 for v in out[5:35]) and all(226 <= v <= 228 for v in out[35 + frames:65 + frames])
+
+        down = [0] * 5 + steady(620, 30) + steady(305, frames) + steady(620, 30) + [0] * 5
+        out = clean_f0_curve(down)
+        island = out[35:35 + frames]
+        assert all(abs(v - 610) < 12 for v in island), (frames, list(island))
+
+    # a sustained octave leap stays
+    leap = [0] * 5 + steady(227, 40) + steady(454, 40) + [0] * 5
+    out = clean_f0_curve(leap)
+    assert all(226 <= v <= 228 for v in out[5:45]) and all(453 <= v <= 455 for v in out[45:85])
+
+    # an island longer than 50 frames stays
+    long = [0] * 5 + steady(227, 30) + steady(454, 60) + steady(227, 30) + [0] * 5
+    out = clean_f0_curve(long)
+    assert all(453 <= v <= 455 for v in out[35:95]) and all(226 <= v <= 228 for v in out[5:35])
