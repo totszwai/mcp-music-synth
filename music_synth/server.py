@@ -169,12 +169,19 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
 
     @mcp.tool()
     def convert_voice(input: str, model: str, pitch_shift: int = 0, f0_method: str | None = None,
-                      index_rate: float | None = None, protect: float | None = None) -> dict:
+                      index_rate: float | None = None, protect: float | None = None,
+                      rmvpe_thred: float = 0.03, f0_floor: float = 0.0, clean_f0: bool = False) -> dict:
         """Start an RVC job that turns a vocal track into the voice of a trained model (semitone pitch_shift).
         f0_method is Applio's pitch extractor: crepe, rmvpe (Applio's default), fcpe, or a hybrid such as
         hybrid[crepe+rmvpe], hybrid[crepe+fcpe], hybrid[rmvpe+fcpe] or hybrid[crepe+rmvpe+fcpe]; try another one if
         notes come out an octave off. index_rate (0 to 1) sets how much the model's index shapes the voice, and
-        protect (0 to 0.5) keeps consonants and breaths from artifacts. Unset means Applio defaults."""
+        protect (0 to 0.5) keeps consonants and breaths from artifacts. Unset means Applio defaults.
+        rmvpe_thred (0 to 1, default 0.03) is RMVPE's voicing threshold: lower keeps softer notes, higher drops more
+        noise. clean_f0 cleans RMVPE's pitch curve before synthesis: it drops non-finite values and values under
+        f0_floor (Hz, default 0 = off, typically 75 to 115), drops voiced blips of 3 frames or less, trims up to 5
+        frames at a phrase end that plunge or jump about 7 semitones, and median-filters single-frame jumps.
+        f0_floor above 0 turns the cleanup on too. These three only affect RMVPE (the default f0_method); at their
+        defaults Applio runs exactly as before."""
         require_engine(config, "applio")
         model_dir = workspace / "models" / safe_name(model)
         if not (model_dir / f"{model}.pth").is_file() or not (model_dir / f"{model}.index").is_file():
@@ -189,6 +196,9 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
             params["index_rate"] = in_range("index_rate", index_rate, 0, 1)
         if protect is not None:
             params["protect"] = in_range("protect", protect, 0, 0.5)
+        if (rmvpe_thred, f0_floor, clean_f0) != (0.03, 0.0, False):
+            params.update(rmvpe_thred=in_range("rmvpe_thred", rmvpe_thred, 0, 1),
+                          f0_floor=in_range("f0_floor", f0_floor, 0, 1100), clean_f0=clean_f0)
         return {"job_id": jobs.submit("convert_voice", params)}
 
     @mcp.tool()

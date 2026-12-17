@@ -681,3 +681,71 @@ def test_applio_runs_from_its_own_folder(tmp_path, monkeypatch):
     paths = [logged.split()[i + 1] for i, arg in enumerate(logged.split())
              if arg in ("--input-path", "--output-path", "--pth-path", "--index-path")]
     assert len(paths) == 4 and all(Path(p).is_absolute() for p in paths), logged
+
+
+def test_clean_f0_curve():
+    np = pytest.importorskip("numpy")
+    from music_synth.applio_runner import clean_f0_curve
+
+    nan, inf = float("nan"), float("inf")
+    # step 1: non-finite and below the floor become unvoiced
+    out = clean_f0_curve([200, nan, 210, inf, 60, 205, 200, 198, 202, 201], f0_floor=75)
+    assert out[1] == 0 and out[3] == 0 and out[4] == 0
+
+    # step 2: voiced blips of up to 3 frames go, 4-frame runs stay
+    out = clean_f0_curve([0, 300, 300, 0, 0, 300, 300, 300, 300, 0, 250, 250, 250, 0])
+    assert list(out[1:3]) == [0, 0]
+    assert list(out[5:9]) == [300, 300, 300, 300]
+    assert list(out[10:13]) == [0, 0, 0]  # 3 frames: a blip
+
+    # step 3: a phrase-end plunge is trimmed, at most 5 frames
+    run = [200.0] * 10 + [60.0] * 3
+    out = clean_f0_curve([0, *run, 0])
+    assert list(out[11:14]) == [0, 0, 0] and out[10] == 200
+    run = [200.0] * 8 + [60.0] * 6  # anchor [end-8:end-4] still mostly 200
+    out = clean_f0_curve([0, *run, 0])
+    assert list(out[10:15]) == [0, 0, 0, 0, 0] and out[9] == 60  # only 5 trimmed
+    run = [200.0] * 10 + [500.0] * 2  # jump up
+    out = clean_f0_curve([0, *run, 0])
+    assert list(out[11:13]) == [0, 0] and out[10] == 200
+
+    # step 4: a single-frame octave spike between voiced frames is median-filtered
+    out = clean_f0_curve([0, 200, 202, 400, 201, 199, 203, 200, 0])
+    assert out[3] == 202
+    # neighbouring spikes are judged from the original values, not cascaded
+    src = np.array([0, 200, 400, 200, 400, 200, 0], dtype=float)
+    out = clean_f0_curve(src)
+    assert list(out[2:5]) == [200, 400, 200]
+
+
+def test_convert_voice_f0_options(tmp_path):
+    applio = tmp_path / "Applio"
+    applio.mkdir()
+    shutil.copy(FAKE, applio / "core.py")
+    config = make_config(tmp_path)
+    config["engines"]["applio"]["command"] = [sys.executable, str(applio / "core.py"), "applio"]
+    mcp = build_server(config)
+    clip = call(mcp, "put_file", name="singer-clips/01.wav", content_base64=WAV)["path"]
+    run_job(mcp, "train_voice", name="singer", clips_dir="inputs/singer-clips", epochs=10)
+
+    def convert_log(**options):
+        status = wait_done(mcp, call(mcp, "convert_voice", input=clip, model="singer", **options)["job_id"])
+        assert status["state"] == "done", status
+        return "\n".join(status["log_tail"])
+
+    plain = convert_log()
+    assert "applio_runner" not in plain and "runner core" not in plain
+    assert "applio_runner" not in convert_log(rmvpe_thred=0.03, f0_floor=0, clean_f0=False)
+
+    tuned = convert_log(rmvpe_thred=0.01, f0_floor=90, clean_f0=True, pitch_shift=2)
+    assert "applio_runner.py" in tuned and "runner core core.py" in tuned
+    assert "'MUSIC_SYNTH_RMVPE_THRED': '0.01'" in tuned
+    assert "'MUSIC_SYNTH_F0_FLOOR': '90'" in tuned or "'MUSIC_SYNTH_F0_FLOOR': '90.0'" in tuned
+    assert "'MUSIC_SYNTH_CLEAN_F0': '1'" in tuned
+    assert "--pitch 2" in tuned
+
+    floor_only = convert_log(f0_floor=80)
+    assert "applio_runner.py" in floor_only and "'MUSIC_SYNTH_CLEAN_F0': '0'" in floor_only
+
+    for bad in ({"rmvpe_thred": 1.5}, {"rmvpe_thred": -0.1}, {"f0_floor": -1}):
+        assert "error" in call(mcp, "convert_voice", input=clip, model="singer", **bad), bad
