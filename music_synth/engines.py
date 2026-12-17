@@ -21,6 +21,7 @@ STEM_COMMANDS = {  # splitter -> default command; DEMUCS_CMD / SEPARATOR_CMD or 
     "separator": ["uvx", "--python", "3.11", "--from", "audio-separator[cpu]==0.49.1", "audio-separator"],
 }
 STEM_TIMEOUTS_S = {"demucs": 1800, "separator": 7200}  # BS-Roformer at overlap 2 takes ~30 min per song on CPU
+F0_RUNNER = str(Path(__file__).with_name("applio_runner.py"))  # convert_voice F0 options
 SEPARATOR_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 
 
@@ -112,8 +113,12 @@ def run_engine(config: dict, name: str, args: list[str], log_path: Path, env: di
     with open(log_path, "ab") as log:
         log.write(f"$ {name} {' '.join(args)}\n".encode())
         log.flush()
+        command = engine["command"]
+        if args and args[0] == F0_RUNNER:  # the F0 runner stands in for core.py, keeping any interpreter flags
+            command = command[:next(i for i, arg in enumerate(command)
+                                    if arg.replace("\\", "/").endswith("core.py"))]
         proc = subprocess.Popen(
-            [*engine["command"], *args], cwd=engine.get("cwd"), env=child_env,
+            [*command, *args], cwd=engine.get("cwd"), env=child_env,
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # no console pop-ups on Windows
             start_new_session=os.name != "nt",
@@ -205,7 +210,7 @@ def make_runners(config: dict, workspace: Path, yue: Yue2, processes: Processes 
         model_dir = workspace / "models" / params["model"]
         output = job_dir / "out" / "converted.wav"
         output.parent.mkdir(parents=True, exist_ok=True)
-        run_engine(config, "applio", [
+        args = [
             "infer", "--input-path", params["input"], "--output-path", str(output),
             "--pth-path", str(model_dir / f"{params['model']}.pth"),
             "--index-path", str(model_dir / f"{params['model']}.index"),
@@ -213,7 +218,19 @@ def make_runners(config: dict, workspace: Path, yue: Yue2, processes: Processes 
             # Applio's CLI options use hyphens; only sent when given, so Applio's defaults apply otherwise
             *(arg for key in ("f0_method", "index_rate", "protect") if key in params
               for arg in ("--" + key.replace("_", "-"), str(params[key]))),
-        ], log_path, processes=processes)
+        ]
+        env = None
+        thred, floor, clean = params.get("rmvpe_thred", 0.03), params.get("f0_floor", 0.0), params.get("clean_f0", False)
+        if (thred, floor, clean) != (0.03, 0.0, False):  # otherwise plain `core.py infer`, exactly as before
+            command = require_engine(config, "applio")["command"]
+            index = next((i for i, arg in enumerate(command) if arg.replace("\\", "/").endswith("core.py")), None)
+            if index is None:
+                raise RuntimeError("rmvpe_thred, f0_floor and clean_f0 need the Applio command to run core.py")
+            # Same Applio python, but our runner wraps core.py: [python, runner, core.py, infer ...]
+            args = [F0_RUNNER, command[index], *args]
+            env = {"MUSIC_SYNTH_RMVPE_THRED": str(thred), "MUSIC_SYNTH_F0_FLOOR": str(floor),
+                   "MUSIC_SYNTH_CLEAN_F0": "1" if clean else "0"}
+        run_engine(config, "applio", args, log_path, env, processes)
         return _relative(workspace, _require_files([output], "RVC conversion"))
 
     def separate_stems(params: dict, job_dir: Path, log_path: Path) -> list[str]:

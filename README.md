@@ -8,13 +8,21 @@ A standalone MCP server that lets an agent write songs with [YuE2](https://githu
 | `generate_songs(songs)`                                       | queue several songs at once, returns job_ids  | YuE2           |
 | `audio_to_abc(input, mode?)`                                  | song (workspace path or song job_id) → `score.abc` (`mode` `full` or `melody`) | SheetSage2 in YuE2 |
 | `train_voice(name, clips_dir, epochs?)`                       | clips → `models/<name>/<name>.pth` + `.index` | RVC via Applio |
-| `convert_voice(input, model, pitch_shift?)`                   | vocal track → that voice                      | RVC via Applio |
+| `convert_voice(input, model, pitch_shift?, f0_method?, index_rate?, protect?, rmvpe_thred?, f0_floor?, clean_f0?)` | vocal track → that voice | RVC via Applio |
 | `separate_stems(input, splitter?, model?, overlap?, shifts?)` | song (workspace path or song job_id) → `vocals.wav` + `no_vocals.wav` | audio-separator (BS-Roformer) or Demucs |
 | `mix(vocals, instrumental, vocal_gain_db?)`                   | vocal over instrumental                       | ffmpeg         |
 | `put_file(name, content_base64)`                              | upload an input, returns its path             | —              |
 | `job_status(job_id)`                                          | state, outputs, log tail                      | —              |
 | `cancel_job(job_id)`                                          | stop a queued or running job (`canceled`)     | —              |
 | `get_file(path)`                                              | download URL (HTTP mode) or base64            | —              |
+
+`convert_voice` pitch options: `f0_method`, `index_rate` and `protect` are passed to Applio's `infer`. `rmvpe_thred`
+(default 0.03) is RMVPE's voicing threshold, `f0_floor` (Hz, default 0) and `clean_f0` (default false) clean RMVPE's
+pitch curve before synthesis: values that are not finite or below `f0_floor` become unvoiced, voiced blips of 3 frames
+or less are dropped, up to 5 frames at the end of a phrase that plunge or jump by about 7 semitones are trimmed, and
+single-frame jumps are median-filtered. `f0_floor` above 0 also turns the cleanup on. These three only affect RMVPE.
+At their defaults Applio runs exactly as before; otherwise music-synth runs a small runner
+(`music_synth/applio_runner.py`) with Applio's Python that wraps Applio's `RMVPE.get_f0` and then runs `core.py infer`.
 
 The engine tools return a `job_id` at once. When a job ends, the server also sends an MCP `notifications/message` (logger `music-synth`, data: `job_id`, `state`, `outputs`, `error`, `warning`, `copied_to`) to the clients connected so far (a client that has called a tool); clients that ignore notifications can poll `job_status`, whose `log_tail` is a list of lines. One worker runs jobs one after another in the order they were queued, so jobs never fight over GPU memory, and a job that fails does not stop the next ones. `generate_songs` queues a list of song requests (each with the same fields as `generate_song`) in one call; if any song in the list is invalid, nothing is queued. Jobs live in `<workspace>/jobs.sqlite3`: `cancel_job` drops a queued job, cancels a running song in YuE2 (`POST /job?id=N&cancel=1`; if that fails, yue-server is stopped and, with autostart, started again) and kills the whole process tree of a running stem, voice or mix job. A song that times out is canceled in YuE2 the same way. Jobs still queued when the server stops are picked up again when it starts, and a job that was running comes back as `error: interrupted`. All paths are relative to the workspace, and anything outside it is rejected.
 
