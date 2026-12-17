@@ -689,32 +689,32 @@ def test_clean_f0_curve():
 
     nan, inf = float("nan"), float("inf")
     # step 1: non-finite and below the floor become unvoiced
-    out = clean_f0_curve([200, nan, 210, inf, 60, 205, 200, 198, 202, 201], f0_floor=75)
+    out = clean_f0_curve([200, nan, 210, inf, 60, 205, 200, 198, 202, 201], f0_floor=75)[0]
     assert out[1] == 0 and out[3] == 0 and out[4] == 0
 
     # step 2: voiced blips of up to 3 frames go, 4-frame runs stay
-    out = clean_f0_curve([0, 300, 300, 0, 0, 300, 300, 300, 300, 0, 250, 250, 250, 0])
+    out = clean_f0_curve([0, 300, 300, 0, 0, 300, 300, 300, 300, 0, 250, 250, 250, 0])[0]
     assert list(out[1:3]) == [0, 0]
     assert list(out[5:9]) == [300, 300, 300, 300]
     assert list(out[10:13]) == [0, 0, 0]  # 3 frames: a blip
 
     # step 3: a phrase-end plunge is trimmed, at most 5 frames
     run = [200.0] * 10 + [60.0] * 3
-    out = clean_f0_curve([0, *run, 0])
+    out = clean_f0_curve([0, *run, 0])[0]
     assert list(out[11:14]) == [0, 0, 0] and out[10] == 200
     run = [200.0] * 8 + [60.0] * 6  # anchor [end-8:end-4] still mostly 200
-    out = clean_f0_curve([0, *run, 0])
+    out = clean_f0_curve([0, *run, 0])[0]
     assert list(out[10:15]) == [0, 0, 0, 0, 0] and out[9] == 60  # only 5 trimmed
     run = [200.0] * 10 + [500.0] * 2  # jump up
-    out = clean_f0_curve([0, *run, 0])
+    out = clean_f0_curve([0, *run, 0])[0]
     assert list(out[11:13]) == [0, 0] and out[10] == 200
 
     # step 4: a single-frame octave spike between voiced frames is median-filtered
-    out = clean_f0_curve([0, 200, 202, 400, 201, 199, 203, 200, 0])
+    out = clean_f0_curve([0, 200, 202, 400, 201, 199, 203, 200, 0])[0]
     assert out[3] == 202
     # neighbouring spikes are judged from the original values, not cascaded
     src = np.array([0, 200, 400, 200, 400, 200, 0], dtype=float)
-    out = clean_f0_curve(src)
+    out = clean_f0_curve(src)[0]
     assert list(out[2:5]) == [200, 400, 200]
 
 
@@ -761,22 +761,166 @@ def test_clamp_octave_islands():
 
     for frames in (13, 25, 42):
         up = [0] * 5 + steady(227, 30) + steady(460, frames) + steady(227, 30) + [0] * 5
-        out = clean_f0_curve(up)
+        out = clean_f0_curve(up)[0]
         island = out[35:35 + frames]
         assert all(abs(v - 230) < 6 for v in island), (frames, list(island))
         assert all(226 <= v <= 228 for v in out[5:35]) and all(226 <= v <= 228 for v in out[35 + frames:65 + frames])
 
         down = [0] * 5 + steady(620, 30) + steady(305, frames) + steady(620, 30) + [0] * 5
-        out = clean_f0_curve(down)
+        out = clean_f0_curve(down)[0]
         island = out[35:35 + frames]
         assert all(abs(v - 610) < 12 for v in island), (frames, list(island))
 
     # a sustained octave leap stays
     leap = [0] * 5 + steady(227, 40) + steady(454, 40) + [0] * 5
-    out = clean_f0_curve(leap)
+    out = clean_f0_curve(leap)[0]
     assert all(226 <= v <= 228 for v in out[5:45]) and all(453 <= v <= 455 for v in out[45:85])
 
-    # an island longer than 50 frames stays
-    long = [0] * 5 + steady(227, 30) + steady(454, 60) + steady(227, 30) + [0] * 5
-    out = clean_f0_curve(long)
-    assert all(453 <= v <= 455 for v in out[35:95]) and all(226 <= v <= 228 for v in out[5:35])
+    # the default max is 80 frames: 63 frames are clamped, an island longer than 80 stays
+    for frames, clamped in ((63, True), (90, False)):
+        long = [0] * 5 + steady(227, 30) + steady(454, frames) + steady(227, 30) + [0] * 5
+        out = clean_f0_curve(long)[0]
+        island = out[35:35 + frames]
+        if clamped:
+            assert all(abs(v - 227) < 6 for v in island), list(island)
+        else:
+            assert all(453 <= v <= 455 for v in island)
+
+    # octave_clamp_max_frames=0 turns the clamp off
+    up = [0] * 5 + steady(227, 30) + steady(460, 25) + steady(227, 30) + [0] * 5
+    out, islands, frames = clean_f0_curve(up, max_frames=0)
+    assert all(459 <= v <= 461 for v in out[35:60]) and (islands, frames) == (0, 0)
+    assert clean_f0_curve(up)[1:] == (1, 25)
+
+
+def test_clamp_single_sided_context():
+    pytest.importorskip("numpy")
+    from music_synth.applio_runner import clean_f0_curve
+
+    # a flip before silence, whose voiced side is backed by more voiced frames across a breath
+    tail = [0] * 5 + steady(227, 20) + [0] * 10 + steady(227, 20) + steady(454, 33) + [0] * 20
+    head = [0] * 20 + steady(454, 33) + steady(227, 20) + [0] * 10 + steady(227, 20) + [0] * 5
+    out = clean_f0_curve(tail)[0]  # default: single-sided
+    assert all(abs(v - 227) < 6 for v in out[55:88]), list(out[55:88])
+    out = clean_f0_curve(head)[0]
+    assert all(abs(v - 227) < 6 for v in out[20:53]), list(out[20:53])
+    out = clean_f0_curve(tail, single_sided=False)[0]  # old behavior: needs both sides
+    assert all(453 <= v <= 455 for v in out[55:88])
+    out = clean_f0_curve(head, single_sided=False)[0]
+    assert all(453 <= v <= 455 for v in out[20:53])
+
+    # unbacked: the only voiced side is itself next to silence, so which part is flipped is a guess; left alone
+    tail = [0] * 5 + steady(227, 30) + steady(454, 25) + [0] * 20
+    out = clean_f0_curve(tail)[0]
+    assert all(226 <= v <= 228 for v in out[5:35]) and all(453 <= v <= 455 for v in out[35:60])
+
+    # a smaller context window cannot see voiced frames past a long breath
+    gap = [0] * 5 + steady(227, 30) + [0] * 30 + steady(454, 20) + steady(227, 30) + [0] * 5
+    assert all(abs(v - 227) < 6 for v in clean_f0_curve(gap)[0][65:85])
+    assert all(453 <= v <= 455 for v in clean_f0_curve(gap, context_frames=10)[0][65:85])
+
+
+def test_f0_ceiling():
+    pytest.importorskip("numpy")
+    from music_synth.applio_runner import apply_f0_fixes, clean_f0_curve
+
+    out = clean_f0_curve([0, *steady(200, 6), 900, 901, *steady(200, 6), 1100, 1100, *steady(200, 6), 0], f0_ceiling=800)[0]
+    assert out[7] == 0 and out[8] == 0 and out[15] == 0 and out[16] == 0 and 199 <= out[1] <= 201 and 199 <= out[20] <= 201
+    assert 899 <= clean_f0_curve([0, *steady(200, 6), 900, 901, *steady(200, 6), 0])[0][7] <= 901  # off by default
+    out, applied = apply_f0_fixes([200, 500], [[0, 0.01, 2.0]], ceiling=300)
+    assert list(out) == [0, 0] and applied == 1  # 400 is above the ceiling
+
+
+def test_f0_octave_fixes():
+    np = pytest.importorskip("numpy")
+    from music_synth.applio_runner import apply_f0_fixes, clean_f0_curve
+
+    # 100 frames per second; unvoiced frames stay 0, frames outside the range stay
+    curve = [200.0] * 100 + [0.0] * 10 + [300.0] * 100
+    out, applied = apply_f0_fixes(curve, [[0.50, 0.70, 2.0], [1.20, 1.50, 0.5]])
+    assert applied == 2
+    assert all(v == 200 for v in out[:50]) and all(v == 400 for v in out[50:70])
+    assert all(v == 200 for v in out[70:100]) and all(v == 0 for v in out[100:110])
+    assert all(v == 300 for v in out[110:120]) and all(v == 150 for v in out[120:150])
+    assert all(v == 300 for v in out[150:])
+
+    # a manual fix is not undone by the auto clamp: cleanup first, fixes last
+    up = np.array([0] * 5 + steady(227, 30) + steady(454, 25) + steady(227, 30) + [0] * 5, dtype=float)
+    cleaned = clean_f0_curve(up)[0]
+    fixed, _ = apply_f0_fixes(cleaned, [[0.35, 0.60, 2.0]])
+    assert all(abs(v - 454) < 12 for v in fixed[35:60]), list(fixed[35:60])
+
+
+def test_convert_voice_f0_clamp_options(tmp_path):
+    applio = tmp_path / "Applio"
+    applio.mkdir()
+    shutil.copy(FAKE, applio / "core.py")
+    config = make_config(tmp_path)
+    config["engines"]["applio"]["command"] = [sys.executable, str(applio / "core.py"), "applio"]
+    mcp = build_server(config)
+    clip = call(mcp, "put_file", name="singer-clips/01.wav", content_base64=WAV)["path"]
+    run_job(mcp, "train_voice", name="singer", clips_dir="inputs/singer-clips", epochs=10)
+
+    def convert_log(**options):
+        status = wait_done(mcp, call(mcp, "convert_voice", input=clip, model="singer", **options)["job_id"])
+        assert status["state"] == "done", status
+        return "\n".join(status["log_tail"])
+
+    defaults = dict(octave_clamp_max_frames=80, octave_clamp_context_frames=60, octave_clamp_single_sided=True,
+                    f0_ceiling=0, f0_octave_fixes=None)
+    assert "applio_runner" not in convert_log(**defaults)
+
+    tuned = convert_log(clean_f0=True, octave_clamp_max_frames=0, octave_clamp_context_frames=40,
+                        octave_clamp_single_sided=False)
+    assert "'MUSIC_SYNTH_OCTAVE_CLAMP_MAX_FRAMES': '0'" in tuned
+    assert "'MUSIC_SYNTH_OCTAVE_CLAMP_CONTEXT_FRAMES': '40'" in tuned
+    assert "'MUSIC_SYNTH_OCTAVE_CLAMP_SINGLE_SIDED': '0'" in tuned
+
+    ceiling = convert_log(f0_ceiling=800)  # runs the runner even with clean_f0 off
+    assert "applio_runner.py" in ceiling and "'MUSIC_SYNTH_F0_CEILING': '800.0'" in ceiling
+    assert "'MUSIC_SYNTH_CLEAN_F0': '0'" in ceiling
+    fixes = convert_log(f0_octave_fixes=[[39.3, 39.7, 0.5], [61.35, 61.65, 2]])
+    assert "'MUSIC_SYNTH_F0_OCTAVE_FIXES': '[[39.3, 39.7, 0.5], [61.35, 61.65, 2.0]]'" in fixes
+
+    for bad in ({"octave_clamp_max_frames": -1}, {"octave_clamp_context_frames": 0}, {"f0_ceiling": -1},
+                {"f0_floor": 500, "f0_ceiling": 400}, {"f0_octave_fixes": [[1, 2]]}, {"f0_octave_fixes": [[2, 1, 2]]},
+                {"f0_octave_fixes": [[-1, 1, 2]]}, {"f0_octave_fixes": [[0, 1, 0]]}, {"f0_octave_fixes": [[0, 1, 8]]},
+                {"f0_octave_fixes": [[0, 1, "x"]]}, {"f0_octave_fixes": "0,1,2"}):
+        assert "error" in call(mcp, "convert_voice", input=clip, model="singer", **bad), bad
+    assert "error" not in call(mcp, "convert_voice", input=clip, model="singer", octave_clamp_max_frames=0,
+                              f0_floor=100, f0_ceiling=900)
+
+
+def test_runner_f0_hook_log_and_order():
+    np = pytest.importorskip("numpy")
+    from music_synth.applio_runner import patch_rmvpe
+
+    up = np.array([0] * 5 + steady(227, 30) + steady(454, 25) + steady(227, 30) + [0] * 5)
+
+    class FakeRMVPE:
+        def get_f0(self, x, filter_radius=0.03):
+            return up.copy()
+
+    import contextlib
+    import io
+
+    def run(**kwargs):
+        cls = type("R", (FakeRMVPE,), {})
+        patch_rmvpe(cls, 0.03, **kwargs)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            f0 = cls().get_f0(None)
+        return f0, out.getvalue()
+
+    f0, log = run(clean=True, f0_floor=0.0)
+    assert log == "[f0] cleanup on, clamped 1 island(s) (25 frames), manual fixes applied: 0/0\n"
+    assert all(abs(v - 227) < 6 for v in f0[35:60])
+
+    # manual fix last: it puts the island back up, the clamp does not undo it
+    f0, log = run(clean=True, f0_floor=0.0, fixes=[[0.35, 0.60, 2.0]])
+    assert "manual fixes applied: 1/1" in log and all(abs(v - 454) < 12 for v in f0[35:60])
+
+    # cleanup off: no clamp, but ceiling and fixes still apply
+    f0, log = run(clean=False, f0_floor=0.0, f0_ceiling=400.0, fixes=[[0.0, 0.2, 0.5]])
+    assert log == "[f0] cleanup off, clamped 0 island(s) (0 frames), manual fixes applied: 1/1\n"
+    assert all(v == 0 for v in f0[35:60]) and all(abs(v - 113.5) < 1 for v in f0[5:20])

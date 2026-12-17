@@ -1,6 +1,7 @@
 """MCP tools. Every path an agent sends is resolved inside the workspace before anything touches it."""
 
 import base64
+import math
 import os
 import re
 import sys
@@ -170,7 +171,10 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
     @mcp.tool()
     def convert_voice(input: str, model: str, pitch_shift: int = 0, f0_method: str | None = None,
                       index_rate: float | None = None, protect: float | None = None,
-                      rmvpe_thred: float = 0.03, f0_floor: float = 0.0, clean_f0: bool = False) -> dict:
+                      rmvpe_thred: float = 0.03, f0_floor: float = 0.0, clean_f0: bool = False,
+                      octave_clamp_max_frames: int = 80, octave_clamp_context_frames: int = 60,
+                      octave_clamp_single_sided: bool = True, f0_ceiling: float = 0.0,
+                      f0_octave_fixes: list[list[float]] | None = None) -> dict:
         """Start an RVC job that turns a vocal track into the voice of a trained model (semitone pitch_shift).
         f0_method is Applio's pitch extractor: crepe, rmvpe (Applio's default), fcpe, or a hybrid such as
         hybrid[crepe+rmvpe], hybrid[crepe+fcpe], hybrid[rmvpe+fcpe] or hybrid[crepe+rmvpe+fcpe]; try another one if
@@ -180,8 +184,17 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
         noise. clean_f0 cleans RMVPE's pitch curve before synthesis: it drops non-finite values and values under
         f0_floor (Hz, default 0 = off, typically 75 to 115), drops voiced blips of 3 frames or less, trims up to 5
         frames at a phrase end that plunge or jump about 7 semitones, and median-filters single-frame jumps.
-        f0_floor above 0 turns the cleanup on too. These three only affect RMVPE (the default f0_method); at their
-        defaults Applio runs exactly as before."""
+        f0_floor above 0 turns the cleanup on too.
+        The cleanup's octave clamp snaps short octave flips back; octave_clamp_max_frames (default 80, about 0.8 s) is
+        the longest flip it snaps, 0 turns the clamp off. octave_clamp_context_frames (default 60) is how many frames
+        on each side it checks for voiced context. octave_clamp_single_sided (default true) also snaps a flip that has
+        voiced context on only one side, such as next to a breath or silence; false needs both sides.
+        f0_ceiling (Hz, default 0 = off) makes values above it unvoiced, like f0_floor does below it.
+        f0_octave_fixes is a list of [start_s, end_s, factor]: voiced frames from start_s to end_s (seconds) are
+        multiplied by factor (0.5 = one octave down, 2 = one up). Fixes run last, after the cleanup, so the clamp
+        cannot undo them. f0_ceiling and f0_octave_fixes apply even when the cleanup is off.
+        All of these only affect RMVPE (the default f0_method); at their defaults Applio runs exactly as before. When
+        any is set, each pitch extraction logs one line starting with [f0] to the job log."""
         require_engine(config, "applio")
         model_dir = workspace / "models" / safe_name(model)
         if not (model_dir / f"{model}.pth").is_file() or not (model_dir / f"{model}.index").is_file():
@@ -196,9 +209,35 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
             params["index_rate"] = in_range("index_rate", index_rate, 0, 1)
         if protect is not None:
             params["protect"] = in_range("protect", protect, 0, 0.5)
-        if (rmvpe_thred, f0_floor, clean_f0) != (0.03, 0.0, False):
-            params.update(rmvpe_thred=in_range("rmvpe_thred", rmvpe_thred, 0, 1),
-                          f0_floor=in_range("f0_floor", f0_floor, 0, 1100), clean_f0=clean_f0)
+        clamp = (octave_clamp_max_frames, octave_clamp_context_frames, octave_clamp_single_sided)
+        if (rmvpe_thred, f0_floor, clean_f0, clamp, f0_ceiling, f0_octave_fixes) != (0.03, 0.0, False, (80, 60, True), 0.0, None):
+            for label, value, low in (("octave_clamp_max_frames", octave_clamp_max_frames, 0),
+                                      ("octave_clamp_context_frames", octave_clamp_context_frames, 1)):
+                if not isinstance(value, int) or isinstance(value, bool) or value < low:
+                    raise ToolError(f"{label} must be an integer >= {low}")
+            if not isinstance(octave_clamp_single_sided, bool):
+                raise ToolError("octave_clamp_single_sided must be true or false")
+            f0_ceiling = in_range("f0_ceiling", f0_ceiling, 0, 4000)
+            f0_floor = in_range("f0_floor", f0_floor, 0, 1100)
+            if f0_floor > 0 and f0_ceiling > 0 and f0_ceiling <= f0_floor:
+                raise ToolError("f0_ceiling must be above f0_floor")
+            fixes = []
+            if f0_octave_fixes is not None and not isinstance(f0_octave_fixes, list):
+                raise ToolError("f0_octave_fixes must be a list of [start_s, end_s, factor]")
+            for fix in f0_octave_fixes or []:
+                if (not isinstance(fix, (list, tuple)) or len(fix) != 3
+                        or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                                   for v in fix)):
+                    raise ToolError("each f0_octave_fixes entry must be three finite numbers [start_s, end_s, factor]")
+                start, end, factor = fix
+                if start < 0 or end <= start or not 0.25 <= factor <= 4:
+                    raise ToolError("each f0_octave_fixes entry needs 0 <= start_s < end_s and 0.25 <= factor <= 4")
+                fixes.append([float(start), float(end), float(factor)])
+            params.update(rmvpe_thred=in_range("rmvpe_thred", rmvpe_thred, 0, 1), f0_floor=f0_floor, clean_f0=clean_f0,
+                          octave_clamp_max_frames=octave_clamp_max_frames,
+                          octave_clamp_context_frames=octave_clamp_context_frames,
+                          octave_clamp_single_sided=octave_clamp_single_sided, f0_ceiling=f0_ceiling,
+                          f0_octave_fixes=fixes)
         return {"job_id": jobs.submit("convert_voice", params)}
 
     @mcp.tool()

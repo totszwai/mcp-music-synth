@@ -221,15 +221,21 @@ def make_runners(config: dict, workspace: Path, yue: Yue2, processes: Processes 
         ]
         env = None
         thred, floor, clean = params.get("rmvpe_thred", 0.03), params.get("f0_floor", 0.0), params.get("clean_f0", False)
-        if (thred, floor, clean) != (0.03, 0.0, False):  # otherwise plain `core.py infer`, exactly as before
+        ceiling, fixes = params.get("f0_ceiling", 0.0), params.get("f0_octave_fixes") or []
+        if (thred, floor, clean, ceiling, fixes) != (0.03, 0.0, False, 0.0, []):  # else plain `core.py infer`, as before
             command = require_engine(config, "applio")["command"]
             index = next((i for i, arg in enumerate(command) if arg.replace("\\", "/").endswith("core.py")), None)
             if index is None:
-                raise RuntimeError("rmvpe_thred, f0_floor and clean_f0 need the Applio command to run core.py")
+                raise RuntimeError("the convert_voice F0 options need the Applio command to run core.py")
             # Same Applio python, but our runner wraps core.py: [python, runner, core.py, infer ...]
             args = [F0_RUNNER, command[index], *args]
             env = {"MUSIC_SYNTH_RMVPE_THRED": str(thred), "MUSIC_SYNTH_F0_FLOOR": str(floor),
-                   "MUSIC_SYNTH_CLEAN_F0": "1" if clean else "0"}
+                   "MUSIC_SYNTH_CLEAN_F0": "1" if clean else "0", "MUSIC_SYNTH_F0_CEILING": str(ceiling),
+                   "MUSIC_SYNTH_F0_OCTAVE_FIXES": json.dumps(fixes),
+                   "MUSIC_SYNTH_OCTAVE_CLAMP_MAX_FRAMES": str(params.get("octave_clamp_max_frames", 80)),
+                   "MUSIC_SYNTH_OCTAVE_CLAMP_CONTEXT_FRAMES": str(params.get("octave_clamp_context_frames", 60)),
+                   "MUSIC_SYNTH_OCTAVE_CLAMP_SINGLE_SIDED": "0" if params.get("octave_clamp_single_sided") is False
+                   else "1"}
         run_engine(config, "applio", args, log_path, env, processes)
         return _relative(workspace, _require_files([output], "RVC conversion"))
 
