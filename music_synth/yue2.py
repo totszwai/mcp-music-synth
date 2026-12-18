@@ -101,6 +101,13 @@ class Yue2:
             self.job_timeout = float(timeout) if timeout else None  # seconds; None scales with the duration
         except ValueError:
             raise ValueError(f"YUE2_JOB_TIMEOUT must be a number of seconds, not {timeout!r}") from None
+        cap = setting(config, "cpu_cap", 80)
+        try:
+            self.cpu_cap = int(str(cap).strip())
+        except ValueError:
+            self.cpu_cap = -1
+        if isinstance(cap, bool) or not 0 <= self.cpu_cap <= 100:  # percent; 0 and 100 mean no cap
+            raise ValueError(f"YUE2_CPU_CAP must be an integer from 0 to 100, not {cap!r}")
         self.log_path = log_path
         self.proc: subprocess.Popen | None = None
         self.current_id: str | None = None  # YuE2's id of the song being generated
@@ -142,9 +149,10 @@ class Yue2:
             self.proc = subprocess.Popen(
                 [str(exe), "--host", "127.0.0.1", "--port", str(port), *self.args], cwd=root, env=env,
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))  # the desktop goes first
         if os.name == "nt":
-            _kill_with_us(self.proc)
+            _kill_with_us(self.proc, self.cpu_cap)
 
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:
@@ -277,7 +285,7 @@ class Yue2:
             self.stop_synth(self.current_id)
 
 
-def _kill_with_us(proc: subprocess.Popen) -> None:
+def _kill_with_us(proc: subprocess.Popen, cpu_cap: int = 0) -> None:
     """Windows: put the child in a job object that dies with us, even when the host stops this process."""
     import ctypes
     from ctypes import wintypes
@@ -290,6 +298,9 @@ def _kill_with_us(proc: subprocess.Popen) -> None:
     class Extended(ctypes.Structure):
         _fields_ = [("Basic", Basic), ("Io", ctypes.c_uint64 * 6), ("p", ctypes.c_size_t), ("q", ctypes.c_size_t),
                     ("r", ctypes.c_size_t), ("s", ctypes.c_size_t)]
+
+    class CpuRate(ctypes.Structure):
+        _fields_ = [("ControlFlags", wintypes.DWORD), ("CpuRate", wintypes.DWORD)]
 
     global _job
     try:
@@ -304,6 +315,10 @@ def _kill_with_us(proc: subprocess.Popen) -> None:
                 and k32.AssignProcessToJobObject(job, int(proc._handle))):
             raise OSError(ctypes.get_last_error())
         _job = job  # keep the handle open until this process ends
+        if 0 < cpu_cap < 100:
+            rate = CpuRate(0x1 | 0x4, cpu_cap * 100)  # ENABLE | HARD_CAP; rate in hundredths of a percent
+            if not k32.SetInformationJobObject(job, 15, ctypes.byref(rate), ctypes.sizeof(rate)):  # CpuRateControl
+                print(f"music-synth: could not cap YuE2 CPU at {cpu_cap}%: {ctypes.get_last_error()}", file=sys.stderr)
     except Exception as err:  # still stopped by atexit on a normal exit
         print(f"music-synth: could not tie YuE2 to this process: {err}", file=sys.stderr)
 
