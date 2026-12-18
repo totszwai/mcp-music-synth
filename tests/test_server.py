@@ -1,5 +1,6 @@
 import base64
 import json
+import ctypes
 import os
 import shlex
 import shutil
@@ -7,6 +8,7 @@ import stat
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
 import pytest
@@ -957,3 +959,63 @@ def test_f0_octave_fixes_pad_offset():
     # past the end of the curve: clamped, nothing breaks
     out, applied = apply_f0_fixes(curve, [[2.95, 3.50, 2.0], [5.0, 6.0, 2.0]], offset_s=1.0)
     assert applied == 1 and all(v == 400 for v in out[395:]) and all(v == 200 for v in out[:395])
+
+
+class FakeK32:  # like kernel32: functions it does not define are plain attributes, not auto-created
+    pass
+
+
+def test_cpu_cap_setting(tmp_path, monkeypatch):
+    assert Yue2({}, tmp_path / "yue2.log").cpu_cap == 80
+    assert Yue2({"yue2": {"cpu_cap": 50}}, tmp_path / "yue2.log").cpu_cap == 50
+    for value in (0, 100, "0", "100"):
+        assert Yue2({"yue2": {"cpu_cap": value}}, tmp_path / "yue2.log").cpu_cap == int(value)
+    monkeypatch.setenv("YUE2_CPU_CAP", "60")
+    assert Yue2({"yue2": {"cpu_cap": 50}}, tmp_path / "yue2.log").cpu_cap == 60  # env wins
+    for bad in (-1, 101, "abc", 80.5, True):
+        monkeypatch.setenv("YUE2_CPU_CAP", str(bad)) if isinstance(bad, str) else monkeypatch.delenv("YUE2_CPU_CAP", raising=False)
+        with pytest.raises(ValueError, match="YUE2_CPU_CAP"):
+            Yue2({"yue2": {"cpu_cap": bad}}, tmp_path / "yue2.log")
+
+
+def test_autostart_uses_below_normal_priority(tmp_path, monkeypatch):
+    import subprocess
+    from music_synth import yue2 as yue2_module
+
+    exe = tmp_path / "build" / "Release" / "yue-server.exe"
+    exe.parent.mkdir(parents=True)
+    exe.touch()
+    yue = Yue2({"yue2": {"dir": str(tmp_path), "autostart": True, "cpu_cap": 70}}, tmp_path / "yue2.log")
+    monkeypatch.setattr(yue, "healthy", lambda: False)
+    monkeypatch.setattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x4000, raising=False)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    calls, tied = {}, []
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: calls.update(kw) or SimpleNamespace(poll=lambda: 0))
+    monkeypatch.setattr(yue2_module, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
+    monkeypatch.setattr(yue2_module, "_kill_with_us", lambda proc, cpu_cap: tied.append(cpu_cap))
+    yue.start()
+    assert calls["creationflags"] == 0x08000000 | 0x4000
+    assert tied == [70]
+
+
+def test_kill_with_us_sets_cpu_hard_cap(monkeypatch):
+    from ctypes import wintypes
+    from music_synth.yue2 import _kill_with_us
+
+    for cap, expected in ((80, [(5, 8000)]), (50, [(5, 5000)]), (0, []), (100, [])):
+        sets = []
+
+        def set_info(job, cls, ptr, size, sets=sets):
+            if cls == 15:
+                word = wintypes.DWORD  # 4 bytes on Windows, 8 on 64-bit Linux
+                words = (word * 2).from_address(ctypes.addressof(ptr._obj))
+                assert size == 2 * ctypes.sizeof(word)
+                sets.append(tuple(words))
+            return 1
+
+        k32 = FakeK32()
+        k32.CreateJobObjectW, k32.SetInformationJobObject = lambda a, b: 123, set_info
+        k32.AssignProcessToJobObject = lambda job, proc: 1
+        monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **k: k32, raising=False)
+        _kill_with_us(SimpleNamespace(_handle=7), cap)
+        assert sets == expected

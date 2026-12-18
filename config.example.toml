@@ -10,6 +10,7 @@ http_port = 8765          # used by --http when no port is given
 [yue2]  # songs. YUE2_* env vars override these.
 # dir = "C:/AI/yue2.cpp"     # yue2.cpp folder; with autostart the server runs build/Release/yue-server.exe from it
 # autostart = true
+# cpu_cap = 80             # Windows: max CPU % for the autostarted yue-server; 0 or 100 = no cap
 # url = "http://127.0.0.1:8087"
 # args = "--model models/YuE2-3B-Q8_0.gguf --vae models/YuE2-Vae-F32.gguf"
 

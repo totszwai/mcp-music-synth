@@ -98,6 +98,7 @@ Each setting is read in this order: the environment variable, then `config.toml`
 | `YUE2_URL`           | `[yue2] url`        | `http://127.0.0.1:8087` |
 | `YUE2_ARGS`          | `[yue2] args`       | the model flags of the YuE2 README |
 | `OUTPUT_DIR`         | `output_dir`        | none (workspace only)   |
+| `YUE2_CPU_CAP`       | `[yue2] cpu_cap`    | `80`                    |
 | `YUE2_JOB_TIMEOUT`   | `[yue2] job_timeout` | 1 hour, or 60 s per second of requested audio if longer (150 s song: 2.5 h) |
 | `DEMUCS_CMD`         | `[engines.demucs] command` | `uvx --python 3.11 --from demucs --with numpy demucs` |
 | `DEMUCS_TIMEOUT`     | `[engines.demucs] timeout` | `1800` (30 min) |
@@ -110,6 +111,7 @@ Each setting is read in this order: the environment variable, then `config.toml`
 - **Start YuE2 automatically** (`YUE2_AUTOSTART`, `true`, `1`, `yes` or `on`): run `build/Release/yue-server.exe` (`build/yue-server` elsewhere) from the YuE2 folder with `--host 127.0.0.1 --port <port of YUE2_URL>` plus `YUE2_ARGS`, and stop it when this server exits. It never starts a second server if one already answers. Otherwise start `yue-server` yourself.
 - **YuE2 server address** (`YUE2_URL`): where the YuE2 server listens.
 - **YuE2 extra arguments** (`YUE2_ARGS`): command-line flags for yue-server, relative to the YuE2 folder (models, adapters, `--device`).
+- **YuE2 CPU cap** (`YUE2_CPU_CAP`, percent, Windows only): the autostarted yue-server runs at below-normal priority, so the desktop goes first, and may use at most this share of the CPU. `0` or `100` turns the cap off; the priority stays below normal. A yue-server you start yourself is not affected.
 - **Song time limit** (`YUE2_JOB_TIMEOUT`, seconds): how long one song (or transcription) may run before it fails with `YuE2 job timed out`. Unset, it is the larger of 3600 and 60 × the song's `duration` (with `abc`, the duration taken from the score); a value here applies to every song.
 - **Applio folder** (`APPLIO_DIR`): the folder of an Applio clone installed with `run-install.bat`. It runs `<folder>/env/python.exe <folder>/core.py` (`<folder>/.venv/bin/python` on Linux/macOS, where `run-install.sh` makes a `.venv`) from that folder.
 - **Applio command** (`APPLIO_CMD`, optional): replaces the Applio command, split like `DEMUCS_CMD`.
