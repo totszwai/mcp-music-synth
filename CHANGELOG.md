@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.0](https://github.com/totszwai/mcp-music-synth/compare/v0.1.0...v0.2.0) (2026-12-18)
+
+
+### Features
+
+* configurable F0 octave clamp, ceiling, and manual fixes ([#16](https://github.com/totszwai/mcp-music-synth/issues/16)) ([5466866](https://github.com/totszwai/mcp-music-synth/commit/546686601f3a8a9377e9e736cbf4929aa6be9981))
+* run yue-server at below-normal priority with configurable CPU cap ([#19](https://github.com/totszwai/mcp-music-synth/issues/19)) ([9891c78](https://github.com/totszwai/mcp-music-synth/commit/9891c786548449c927e2b4687a883afe2f6de1bc))
+
+
+### Bug Fixes
+
+* align f0_octave_fixes with Applio's leading pad ([#18](https://github.com/totszwai/mcp-music-synth/issues/18)) ([1ad76e5](https://github.com/totszwai/mcp-music-synth/commit/1ad76e52c54faf1bf7c3297cf8e52e6d47e202aa))
+
 ## [0.1.0](https://github.com/totszwai/mcp-music-synth/compare/v0.0.1...v0.1.0) (2026-12-17)
 
 
