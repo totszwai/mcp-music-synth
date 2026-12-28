@@ -32,8 +32,16 @@ frames per second) are multiplied by `factor` (0.25 to 4). The order is cleanup 
 `f0_ceiling` and `f0_octave_fixes` also apply when the cleanup is off. All of these only affect RMVPE. Each pitch
 extraction through the runner logs one line to the job log, e.g.
 `[f0] cleanup on, clamped 1 island(s) (25 frames), manual fixes applied: 0/0`. When fixes are given, the line ends with the padding offset Applio adds before the input, e.g. `(offset 1.00 s)`; fix times are on the input file's timeline.
-At their defaults Applio runs exactly as before; otherwise music-synth runs a small runner
-(`music_synth/applio_runner.py`) with Applio's Python that wraps Applio's `RMVPE.get_f0` and then runs `core.py infer`.
+music-synth runs a small runner (`music_synth/applio_runner.py`) with Applio's Python that runs `core.py infer`,
+and wraps Applio's `RMVPE.get_f0` when one of the pitch options above is set.
+
+`convert_voice` keeps the desktop responsive while Applio runs. On Windows the Applio process starts at below-normal
+priority. Its CPU threads are capped at `cpu_threads`: the `convert_voice` option, else `MUSIC_SYNTH_CPU_THREADS`, else
+`[engines.applio] cpu_threads`, else half the logical cores (at least 1). `0` means no cap. A cap sets
+`OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS` and `NUMEXPR_NUM_THREADS` for Applio, calls
+`torch.set_num_threads` and `faiss.omp_set_num_threads` in the runner, and on Windows limits the process to that many
+CPU cores. The runner also writes one line to the job log saying whether PyTorch sees CUDA, e.g.
+`[device] cuda=True device=NVIDIA GeForce RTX 3060 count=1 torch=2.5.1`.
 
 The engine tools return a `job_id` at once. When a job ends, the server also sends an MCP `notifications/message` (logger `music-synth`, data: `job_id`, `state`, `outputs`, `error`, `warning`, `copied_to`) to the clients connected so far (a client that has called a tool); clients that ignore notifications can poll `job_status`, whose `log_tail` is a list of lines. One worker runs jobs one after another in the order they were queued, so jobs never fight over GPU memory, and a job that fails does not stop the next ones. `generate_songs` queues a list of song requests (each with the same fields as `generate_song`) in one call; if any song in the list is invalid, nothing is queued. Jobs live in `<workspace>/jobs.sqlite3`: `cancel_job` drops a queued job, cancels a running song in YuE2 (`POST /job?id=N&cancel=1`; if that fails, yue-server is stopped and, with autostart, started again) and kills the whole process tree of a running stem, voice or mix job. A song that times out is canceled in YuE2 the same way. Jobs still queued when the server stops are picked up again when it starts, and a job that was running comes back as `error: interrupted`. All paths are relative to the workspace, and anything outside it is rejected.
 
@@ -105,6 +113,7 @@ Each setting is read in this order: the environment variable, then `config.toml`
 | `SEPARATOR_CMD`      | `[engines.separator] command` | `uvx --python 3.11 --from audio-separator[cpu]==0.49.1 audio-separator` |
 | `SEPARATOR_TIMEOUT`  | `[engines.separator] timeout` | `7200` (2 h) |
 | `APPLIO_DIR`         | `[engines.applio] command` and `cwd` | none |
+| `MUSIC_SYNTH_CPU_THREADS` | `[engines.applio] cpu_threads` | half the logical cores (`0` = no cap) |
 | `APPLIO_CMD`         | `[engines.applio] command` | derived from `APPLIO_DIR` |
 
 - **YuE2 folder** (`YUE2_DIR`): where yue2.cpp is built. Only needed for autostart.

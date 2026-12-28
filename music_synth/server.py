@@ -13,7 +13,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import FileResponse, PlainTextResponse
 
-from .engines import Processes, make_runners, require_engine
+from .engines import Processes, cpu_threads as resolve_cpu_threads, make_runners, require_engine
 from .jobs import JobQueue
 from .yue2 import Yue2, abc_duration
 
@@ -174,7 +174,7 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
                       rmvpe_thred: float = 0.03, f0_floor: float = 0.0, clean_f0: bool = False,
                       octave_clamp_max_frames: int = 80, octave_clamp_context_frames: int = 60,
                       octave_clamp_single_sided: bool = True, f0_ceiling: float = 0.0,
-                      f0_octave_fixes: list[list[float]] | None = None) -> dict:
+                      f0_octave_fixes: list[list[float]] | None = None, cpu_threads: int | None = None) -> dict:
         """Start an RVC job that turns a vocal track into the voice of a trained model (semitone pitch_shift).
         f0_method is Applio's pitch extractor: crepe, rmvpe (Applio's default), fcpe, or a hybrid such as
         hybrid[crepe+rmvpe], hybrid[crepe+fcpe], hybrid[rmvpe+fcpe] or hybrid[crepe+rmvpe+fcpe]; try another one if
@@ -193,8 +193,11 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
         f0_octave_fixes is a list of [start_s, end_s, factor]: voiced frames from start_s to end_s (seconds) are
         multiplied by factor (0.5 = one octave down, 2 = one up). Fixes run last, after the cleanup, so the clamp
         cannot undo them. f0_ceiling and f0_octave_fixes apply even when the cleanup is off.
-        All of these only affect RMVPE (the default f0_method); at their defaults Applio runs exactly as before. When
-        any is set, each pitch extraction logs one line starting with [f0] to the job log."""
+        All of these only affect RMVPE (the default f0_method). When any is set, each pitch extraction logs one line
+        starting with [f0] to the job log.
+        cpu_threads caps the CPU threads Applio may use (default: half the logical cores, or MUSIC_SYNTH_CPU_THREADS /
+        [engines.applio] cpu_threads); 0 means no cap. On Windows the conversion also runs at below-normal priority.
+        The job log gets one line starting with [device] saying whether PyTorch sees CUDA."""
         require_engine(config, "applio")
         model_dir = workspace / "models" / safe_name(model)
         if not (model_dir / f"{model}.pth").is_file() or not (model_dir / f"{model}.index").is_file():
@@ -238,6 +241,15 @@ def build_server(config: dict, public_url: str | None = None) -> MCPServer:
                           octave_clamp_context_frames=octave_clamp_context_frames,
                           octave_clamp_single_sided=octave_clamp_single_sided, f0_ceiling=f0_ceiling,
                           f0_octave_fixes=fixes)
+        if cpu_threads is not None and (not isinstance(cpu_threads, int) or isinstance(cpu_threads, bool)
+                                        or cpu_threads < 0):
+            raise ToolError("cpu_threads must be an integer >= 0 (0 = uncapped)")
+        try:
+            resolve_cpu_threads(config, cpu_threads)  # checks MUSIC_SYNTH_CPU_THREADS / [engines.applio] cpu_threads too
+        except ValueError as err:
+            raise ToolError(str(err)) from None
+        if cpu_threads is not None:
+            params["cpu_threads"] = cpu_threads
         return {"job_id": jobs.submit("convert_voice", params)}
 
     @mcp.tool()

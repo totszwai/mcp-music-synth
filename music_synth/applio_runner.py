@@ -1,5 +1,6 @@
-"""Runs Applio's `core.py infer` with RMVPE's pitch curve adjusted, for convert_voice's rmvpe_thred / f0_floor /
-clean_f0 / f0_ceiling / f0_octave_fixes options. Started as `<applio python> applio_runner.py <core.py> infer ...` from
+"""Runs Applio's `core.py infer` for convert_voice: caps its CPU threads (MUSIC_SYNTH_CPU_THREADS), logs the torch
+device, and adjusts RMVPE's pitch curve for convert_voice's rmvpe_thred / f0_floor / clean_f0 / f0_ceiling /
+f0_octave_fixes options. Started as `<applio python> applio_runner.py <core.py> infer ...` from
 the Applio folder.
 
 Applio's CLI has no option for RMVPE's threshold, and convert_voice leaves Applio untouched, so this wraps
@@ -16,6 +17,60 @@ from pathlib import Path
 import numpy as np
 
 FPS = 100  # RMVPE frames: 16 kHz audio, hop 160
+F0_ENV = ("MUSIC_SYNTH_RMVPE_THRED", "MUSIC_SYNTH_F0_FLOOR", "MUSIC_SYNTH_CLEAN_F0", "MUSIC_SYNTH_F0_CEILING",
+          "MUSIC_SYNTH_F0_OCTAVE_FIXES", "MUSIC_SYNTH_OCTAVE_CLAMP_MAX_FRAMES", "MUSIC_SYNTH_OCTAVE_CLAMP_CONTEXT_FRAMES",
+          "MUSIC_SYNTH_OCTAVE_CLAMP_SINGLE_SIDED")
+
+
+def limit_cpu_threads() -> None:
+    """Cap torch/faiss threads and, on Windows, the CPU affinity to MUSIC_SYNTH_CPU_THREADS (default half the logical
+    cores, 0 = uncapped). Never raises: a failed cap only prints a warning."""
+    raw = os.environ.get("MUSIC_SYNTH_CPU_THREADS", "").strip()
+    try:
+        threads = int(raw) if raw else max(1, (os.cpu_count() or 2) // 2)
+    except ValueError:
+        print(f"[cpu] ignoring MUSIC_SYNTH_CPU_THREADS={raw!r}", flush=True)
+        return
+    if threads <= 0:
+        return
+    for name in ("torch", "faiss"):
+        try:
+            module = __import__(name)
+            (module.set_num_threads if name == "torch" else module.omp_set_num_threads)(threads)
+        except Exception:  # missing or broken optional library
+            pass
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        process = kernel32.GetCurrentProcess()
+        allowed = (1 << min(os.cpu_count() or threads, 8 * ctypes.sizeof(ctypes.c_size_t))) - 1
+        current = ctypes.c_size_t()
+        if kernel32.GetProcessAffinityMask(ctypes.c_void_p(process), ctypes.byref(current), ctypes.byref(ctypes.c_size_t())):
+            allowed &= current.value
+        mask = 0
+        for bit in (1 << i for i in range(allowed.bit_length())):  # the first `threads` cores this process may use
+            if allowed & bit and mask.bit_count() < threads:
+                mask |= bit
+        kernel32.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        if not kernel32.SetProcessAffinityMask(ctypes.c_void_p(process), mask):
+            raise OSError(f"SetProcessAffinityMask failed ({ctypes.get_last_error()})")
+    except Exception as err:
+        print(f"[cpu] could not set CPU affinity: {err}", flush=True)
+
+
+def log_device() -> None:
+    """One line saying whether PyTorch sees CUDA, e.g. [device] cuda=True device=... count=1 torch=2.x."""
+    try:
+        import torch
+        cuda = torch.cuda.is_available()
+        device = torch.cuda.get_device_name(0) if cuda else "cpu"
+        print(f"[device] cuda={cuda} device={device} count={torch.cuda.device_count()} torch={torch.__version__}",
+              flush=True)
+    except Exception as err:
+        print(f"[device] cuda=False device=unknown ({type(err).__name__}: {err})", flush=True)
 
 
 def clamp_octave_islands(f0, max_frames: int = 80, context_frames: int = 60, single_sided: bool = True):
@@ -180,6 +235,8 @@ def patch_rmvpe(rmvpe_cls, thred: float, clean: bool, f0_floor: float, f0_ceilin
 
 
 def main() -> None:
+    limit_cpu_threads()
+    log_device()
     core = Path(sys.argv[1]).resolve()
     here = str(Path(__file__).resolve().parent)
     if here in sys.path:
@@ -190,7 +247,7 @@ def main() -> None:
     env = os.environ.get
     thred = float(env("MUSIC_SYNTH_RMVPE_THRED", 0.03))
     f0_floor = float(env("MUSIC_SYNTH_F0_FLOOR", 0.0))
-    if (Path.cwd() / "rvc").is_dir() or (core.parent / "rvc").is_dir():
+    if any(key in os.environ for key in F0_ENV) and ((Path.cwd() / "rvc").is_dir() or (core.parent / "rvc").is_dir()):
         from rvc.lib.predictors.f0 import RMVPE  # Applio's own module, in Applio's environment
         patch_rmvpe(RMVPE, thred, env("MUSIC_SYNTH_CLEAN_F0") == "1" or f0_floor > 0, f0_floor,
                     float(env("MUSIC_SYNTH_F0_CEILING", 0.0)), json.loads(env("MUSIC_SYNTH_F0_OCTAVE_FIXES", "[]")),
