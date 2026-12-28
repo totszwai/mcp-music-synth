@@ -679,7 +679,7 @@ def test_applio_runs_from_its_own_folder(tmp_path, monkeypatch):
         assert status["state"] == "done", status
         runs = [line for line in status["log_tail"] if line.startswith("fake applio")]
         assert runs and all(line.endswith(f" cwd {applio}") for line in runs), status["log_tail"]
-    logged = next(line for line in converted["log_tail"] if line.startswith("$ applio infer"))
+    logged = next(line for line in converted["log_tail"] if line.startswith("$ applio ") and " infer " in line)
     paths = [logged.split()[i + 1] for i, arg in enumerate(logged.split())
              if arg in ("--input-path", "--output-path", "--pth-path", "--index-path")]
     assert len(paths) == 4 and all(Path(p).is_absolute() for p in paths), logged
@@ -735,9 +735,8 @@ def test_convert_voice_f0_options(tmp_path):
         assert status["state"] == "done", status
         return "\n".join(status["log_tail"])
 
-    plain = convert_log()
-    assert "applio_runner" not in plain and "runner core" not in plain
-    assert "applio_runner" not in convert_log(rmvpe_thred=0.03, f0_floor=0, clean_f0=False)
+    for plain in (convert_log(), convert_log(rmvpe_thred=0.03, f0_floor=0, clean_f0=False)):  # runner, but no F0 patch
+        assert "applio_runner.py" in plain and "runner core core.py" in plain and "MUSIC_SYNTH_RMVPE_THRED" not in plain
 
     tuned = convert_log(rmvpe_thred=0.01, f0_floor=90, clean_f0=True, pitch_shift=2)
     assert "applio_runner.py" in tuned and "runner core core.py" in tuned
@@ -870,7 +869,8 @@ def test_convert_voice_f0_clamp_options(tmp_path):
 
     defaults = dict(octave_clamp_max_frames=80, octave_clamp_context_frames=60, octave_clamp_single_sided=True,
                     f0_ceiling=0, f0_octave_fixes=None)
-    assert "applio_runner" not in convert_log(**defaults)
+    defaults_log = convert_log(**defaults)  # runner, but no F0 patch
+    assert "applio_runner.py" in defaults_log and "MUSIC_SYNTH_OCTAVE_CLAMP_MAX_FRAMES" not in defaults_log
 
     tuned = convert_log(clean_f0=True, octave_clamp_max_frames=0, octave_clamp_context_frames=40,
                         octave_clamp_single_sided=False)
@@ -1019,3 +1019,140 @@ def test_kill_with_us_sets_cpu_hard_cap(monkeypatch):
         monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **k: k32, raising=False)
         _kill_with_us(SimpleNamespace(_handle=7), cap)
         assert sets == expected
+
+
+def test_cpu_threads_setting(tmp_path, monkeypatch):
+    from music_synth.engines import cpu_threads
+
+    monkeypatch.delenv("MUSIC_SYNTH_CPU_THREADS", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 12)
+    assert cpu_threads({}) == 6
+    monkeypatch.setattr(os, "cpu_count", lambda: 1)
+    assert cpu_threads({}) == 1
+    monkeypatch.setattr(os, "cpu_count", lambda: None)
+    assert cpu_threads({}) == 1
+    applio = {"engines": {"applio": {"cpu_threads": 3}}}
+    assert cpu_threads(applio) == 3
+    assert cpu_threads(applio, 0) == 0  # uncapped
+    assert cpu_threads(applio, 5) == 5
+    monkeypatch.setenv("MUSIC_SYNTH_CPU_THREADS", "4")
+    assert cpu_threads(applio) == 4  # env wins over config
+    assert cpu_threads(applio, 2) == 2  # the call wins over env
+    monkeypatch.delenv("MUSIC_SYNTH_CPU_THREADS")
+    assert cpu_threads({"engines": {"applio": {"cpu_threads": "0"}}}) == 0
+    for bad in (-1, "-2", "abc", 2.5, True):
+        with pytest.raises(ValueError, match="cpu_threads"):
+            cpu_threads({}, bad)
+    monkeypatch.setenv("MUSIC_SYNTH_CPU_THREADS", "-1")
+    with pytest.raises(ValueError, match="MUSIC_SYNTH_CPU_THREADS"):
+        cpu_threads({})
+
+
+def test_convert_voice_cpu_threads_env_and_priority(tmp_path, monkeypatch):
+    import subprocess
+    from music_synth import engines
+
+    monkeypatch.delenv("MUSIC_SYNTH_CPU_THREADS", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    applio = tmp_path / "Applio"
+    applio.mkdir()
+    shutil.copy(FAKE, applio / "core.py")
+    config = make_config(tmp_path)
+    config["engines"]["applio"]["command"] = [sys.executable, str(applio / "core.py"), "applio"]
+    mcp = build_server(config)
+    clip = call(mcp, "put_file", name="singer-clips/01.wav", content_base64=WAV)["path"]
+    run_job(mcp, "train_voice", name="singer", clips_dir="inputs/singer-clips", epochs=10)
+
+    launches = []
+    real_popen = subprocess.Popen
+
+    def spy_popen(command, **kwargs):
+        launches.append((list(map(str, command)), dict(kwargs)))
+        kwargs.pop("creationflags", None)  # Windows-only argument
+        return real_popen(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
+    monkeypatch.setattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x4000, raising=False)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+
+    def convert(**options):
+        launches.clear()
+        status = wait_done(mcp, call(mcp, "convert_voice", input=clip, model="singer", **options)["job_id"])
+        assert status["state"] == "done", status
+        [(command, kwargs)] = [launch for launch in launches if any("core.py" in arg for arg in launch[0])]
+        assert any(arg.endswith("applio_runner.py") for arg in command)
+        return "\n".join(status["log_tail"]), kwargs
+
+    thread_vars = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+    log, kwargs = convert()  # default: half of 8 cores, even with default F0 options
+    assert "'MUSIC_SYNTH_CPU_THREADS': '4'" in log
+    assert all(kwargs["env"][name] == "4" for name in thread_vars)
+    assert kwargs["creationflags"] == 0x08000000  # not Windows here: no priority flag
+
+    monkeypatch.setattr(engines, "sys", SimpleNamespace(platform="win32"))
+    log, kwargs = convert(cpu_threads=2)
+    assert "'MUSIC_SYNTH_CPU_THREADS': '2'" in log and all(kwargs["env"][name] == "2" for name in thread_vars)
+    assert kwargs["creationflags"] == 0x08000000 | 0x4000
+
+    log, kwargs = convert(cpu_threads=0)  # uncapped: no thread env vars, still below-normal priority
+    assert "'MUSIC_SYNTH_CPU_THREADS': '0'" in log
+    assert all(kwargs["env"].get(name) == os.environ.get(name) for name in thread_vars)  # left as inherited
+    assert kwargs["creationflags"] == 0x08000000 | 0x4000
+
+    for bad in (-1, 1.5):  # the MCP schema already rejects true as a non-integer
+        assert "error" in call(mcp, "convert_voice", input=clip, model="singer", cpu_threads=bad), bad
+
+
+def test_applio_runner_limits_threads_and_logs_device(monkeypatch, capsys):
+    import ctypes
+    from music_synth import applio_runner
+
+    calls = []
+    torch = SimpleNamespace(__version__="2.5.0", set_num_threads=lambda n: calls.append(("torch", n)),
+                            cuda=SimpleNamespace(is_available=lambda: True, get_device_name=lambda i: "Test GPU",
+                                                 device_count=lambda: 1))
+    faiss = SimpleNamespace(omp_set_num_threads=lambda n: calls.append(("faiss", n)))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "faiss", faiss)
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+
+    monkeypatch.delenv("MUSIC_SYNTH_CPU_THREADS", raising=False)
+    applio_runner.limit_cpu_threads()
+    assert calls == [("torch", 4), ("faiss", 4)]
+    calls.clear()
+    monkeypatch.setenv("MUSIC_SYNTH_CPU_THREADS", "0")
+    applio_runner.limit_cpu_threads()
+    assert calls == []
+    monkeypatch.setenv("MUSIC_SYNTH_CPU_THREADS", "3")
+    applio_runner.limit_cpu_threads()
+    assert calls == [("torch", 3), ("faiss", 3)]
+
+    monkeypatch.setitem(sys.modules, "torch", None)  # import fails: must not raise
+    monkeypatch.setitem(sys.modules, "faiss", None)
+    applio_runner.limit_cpu_threads()
+    applio_runner.log_device()
+    assert "[device] cuda=False device=unknown" in capsys.readouterr().out
+
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    applio_runner.log_device()
+    assert capsys.readouterr().out.strip() == "[device] cuda=True device=Test GPU count=1 torch=2.5.0"
+
+    masks = []
+    kernel32 = FakeK32()
+    kernel32.GetCurrentProcess = lambda: 99
+
+    def get_mask(process, current, system):
+        current._obj.value = 0b11111100  # cores 0 and 1 not allowed
+        return 1
+
+    kernel32.GetProcessAffinityMask = get_mask
+    kernel32.SetProcessAffinityMask = lambda process, mask: masks.append(mask) or 1
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=kernel32), raising=False)
+    monkeypatch.setattr(applio_runner, "sys", SimpleNamespace(**{**vars(sys), "platform": "win32"}))
+    monkeypatch.setitem(sys.modules, "faiss", faiss)
+    applio_runner.limit_cpu_threads()
+    assert masks == [0b00011100]  # the first 3 allowed cores: 2, 3, 4
+
+    kernel32.SetProcessAffinityMask = lambda process, mask: 0  # failure only warns
+    applio_runner.limit_cpu_threads()
+    assert "[cpu] could not set CPU affinity" in capsys.readouterr().out

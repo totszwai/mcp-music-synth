@@ -17,6 +17,7 @@ http_port = 8765          # used by --http when no port is given
 [engines.applio]   # Applio (RVC training and inference)
 command = ["C:/AI/Applio/env/python.exe", "C:/AI/Applio/core.py"]
 cwd = "C:/AI/Applio"
+# cpu_threads = 4           # convert_voice: CPU threads Applio may use; default half the logical cores, 0 = no cap
 
 [engines.demucs]
 command = ["C:/AI/demucs/.venv/Scripts/python.exe", "-m", "demucs"]
